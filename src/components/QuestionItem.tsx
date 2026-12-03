@@ -21,7 +21,6 @@ interface QuestionItemProps {
   bankId: string;
   index: number;
   total: number;
-  hasSession?: boolean;
   isOwner: boolean;
 }
 
@@ -30,7 +29,6 @@ export default function QuestionItem({
   bankId,
   index,
   total,
-  hasSession,
   isOwner,
 }: QuestionItemProps) {
   const [isEditing, setIsEditing] = useState(false);
@@ -122,7 +120,6 @@ export default function QuestionItem({
         question={question.questionText}
         answers={question.answers}
         options={question.options}
-        hasSession={hasSession}
         isOwner={isOwner}
       />
     </div>

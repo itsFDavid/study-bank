@@ -18,6 +18,7 @@ export default function AuthButtons() {
   }
 
   if (session?.user) {
+    const isGuest = session.user.isGuest;
     return (
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 pl-2 pr-3 py-1 rounded-full shadow-sm">
@@ -37,7 +38,23 @@ export default function AuthButtons() {
           <span className="text-xs font-semibold text-slate-700 tracking-tight max-w-[120px] truncate">
             {session.user.name}
           </span>
+          {isGuest && (
+            <span className="text-[9px] font-bold uppercase tracking-wider text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+              Temporal
+            </span>
+          )}
         </div>
+
+        {isGuest && (
+          <button
+            onClick={() => signIn("google")}
+            className="bg-slate-950 hover:bg-slate-800 text-white px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider rounded-md transition-colors flex items-center gap-1.5 shadow-sm"
+            title="Inicia sesión para crear tus propios bancos y dejar reseñas"
+          >
+            <LogIn size={12} />
+            Google
+          </button>
+        )}
 
         <button
           onClick={handleLogout}

@@ -3,8 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getSessionUser } from "@/lib/session";
 
 import { checkLimit, reviewLimiter } from "@/lib/ratelimit";
 import { getClientIp } from "@/lib/get-ip";
@@ -24,10 +23,6 @@ type ActionError = {
 
 type ActionResult = ActionSuccess | ActionError;
 
-interface CustomSessionUser {
-  id: string;
-}
-
 // =====================================================
 // ESQUEMA DE VALIDACIÓN ESPECÍFICO (ZOD)
 // =====================================================
@@ -45,10 +40,9 @@ const reviewSchema = z.object({
 
 // Helper de seguridad aislado para las reseñas
 async function getLoggedUserId(): Promise<string> {
-  const session = await getServerSession(authOptions);
-  const user = session?.user as CustomSessionUser | undefined;
-  
-  if (!user || !user.id) {
+  const user = await getSessionUser();
+
+  if (!user || user.isGuest) {
     throw new Error("UNAUTHORIZED: Los invitados no pueden dejar reseñas. Por favor inicia sesión con Google.");
   }
   return user.id;

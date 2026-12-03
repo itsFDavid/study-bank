@@ -15,12 +15,15 @@ model User {
   name          String?
   email         String?   @unique
   image         String?   // URL de la foto de perfil de Google
+  isGuest       Boolean   @default(false) // Usuario temporal creado al iniciar un cuestionario sin cuenta
   createdAt     DateTime  @default(now())
   
   banks         Bank[]    // Bancos creados por este usuario
   reviews       Review[]  // Reseñas escritas por este usuario
 
   attempts Attempt[] // Intentos realizados por este usuario
+
+  @@index([isGuest, createdAt]) // Para la limpieza periódica de invitados
 }
 
 // El "Banco" de preguntas con configuraciones avanzadas del Autor

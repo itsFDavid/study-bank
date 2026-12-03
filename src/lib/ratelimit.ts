@@ -7,6 +7,7 @@ const globalForRedis = global as unknown as {
   mutationLimiter: RateLimiterRedis;
   reviewLimiter: RateLimiterRedis;
   attemptLimiter: RateLimiterRedis;
+  guestLimiter: RateLimiterRedis;
 };
 
 // 2. Instanciar el cliente de ioredis (se conecta automáticamente)
@@ -38,7 +39,17 @@ export const attemptLimiter =
   new RateLimiterRedis({
     storeClient: redisClient,
     keyPrefix: "rl:attempt",
-    points: 5,
+    points: 20,
+    duration: 3600,
+  });
+
+// Creación de usuarios temporales: por IP
+export const guestLimiter =
+  globalForRedis.guestLimiter ||
+  new RateLimiterRedis({
+    storeClient: redisClient,
+    keyPrefix: "rl:guest",
+    points: 10,
     duration: 3600,
   });
 
@@ -48,6 +59,7 @@ if (process.env.NODE_ENV !== "production") {
   globalForRedis.mutationLimiter = mutationLimiter;
   globalForRedis.reviewLimiter = reviewLimiter;
   globalForRedis.attemptLimiter = attemptLimiter;
+  globalForRedis.guestLimiter = guestLimiter;
 }
 
 // Helper tipado para consumir un punto
