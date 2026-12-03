@@ -1,17 +1,11 @@
 import { prisma } from "@/lib/prisma";
-import { revalidatePath } from "next/cache";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getSessionUser } from "@/lib/session";
 import ResponsiveHeader from "@/components/ResponsiveHeader";
 import CreateBankForm from "@/components/CreateBankForm";
 import BankCard from "@/components/BankCard";
 import Pagination from "@/components/Pagination";
 
 export const dynamic = "force-dynamic";
-
-interface CustomSessionUser {
-  id: string;
-}
 
 interface BankSummaryData {
   id: string;
@@ -27,32 +21,19 @@ interface PageProps {
 
 export default async function Home({ searchParams }: PageProps) {
   const resolvedParams = await searchParams;
-  const view = resolvedParams.view || "all";
-  const currentPage = Number(resolvedParams.page || "1");
+  const view = resolvedParams.view === "mine" ? "mine" : "all";
+  const parsedPage = Number.parseInt(resolvedParams.page ?? "", 10);
+  const requestedPage = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
   const pageSize = 20;
 
-  const session = await getServerSession(authOptions);
-  const user = session?.user as CustomSessionUser | undefined;
+  const user = await getSessionUser();
   const userId: string | undefined = user?.id;
-
-  // Server Action atómica para registrar bancos
-  async function handleCreateBank(title: string): Promise<void> {
-    "use server";
-    const currentSession = await getServerSession(authOptions);
-    const currentUserId = (
-      currentSession?.user as CustomSessionUser | undefined
-    )?.id;
-    if (!currentUserId) return;
-
-    await prisma.bank.create({
-      data: { title, userId: currentUserId, isPublic: false },
-    });
-    revalidatePath("/");
-  }
+  // Los invitados (usuarios temporales) no tienen "Mis Bancos" ni pueden crear
+  const isRegistered = !!user && !user.isGuest;
 
   // 1. Construcción del Filtro Condicional (Seguridad)
   let whereClause = {};
-  if (view === "mine" && userId) {
+  if (view === "mine" && isRegistered) {
     whereClause = { userId: userId }; // Mis Bancos (propios, tanto públicos como privados)
   } else {
     whereClause = { isPublic: true }; // Bancos Públicos (todos los usuarios)
@@ -60,7 +41,8 @@ export default async function Home({ searchParams }: PageProps) {
 
   // 2. Ejecutar conteo total para la Paginación Matemática
   const totalBanks = await prisma.bank.count({ where: whereClause });
-  const totalPages = Math.ceil(totalBanks / pageSize);
+  const totalPages = Math.max(1, Math.ceil(totalBanks / pageSize));
+  const currentPage = Math.min(requestedPage, totalPages);
 
   // 3. Consulta Paginada a PostgreSQL
   const banks: BankSummaryData[] = await prisma.bank.findMany({
@@ -86,7 +68,7 @@ export default async function Home({ searchParams }: PageProps) {
   return (
     <main className="min-h-screen bg-slate-50 font-sans pb-12">
       {/* Componente del Header con Menú Hamburguesa */}
-      <ResponsiveHeader formattedDate={formattedDate} hasSession={!!userId} />
+      <ResponsiveHeader formattedDate={formattedDate} hasSession={isRegistered} />
 
       <div className="max-w-7xl mx-auto px-6 md:px-8 py-12">
         <div className="mb-10">
@@ -104,9 +86,9 @@ export default async function Home({ searchParams }: PageProps) {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
           {/* Solo mostrar el formulario de creación si está en "Mis Bancos" y logueado */}
-          {userId && view === "mine" && (
+          {isRegistered && view === "mine" && (
             <div>
-              <CreateBankForm onCreate={handleCreateBank} />
+              <CreateBankForm />
             </div>
           )}
 

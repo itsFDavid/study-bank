@@ -29,7 +29,12 @@ export default function DeleteBankButton({ bankId }: { bankId: string }) {
     const toastId = toast.loading("Eliminando banco...");
 
     try {
-      await deleteBank(bankId);
+      const result = await deleteBank(bankId);
+      if (!result.success) {
+        toast.error(result.error || "No se pudo eliminar el banco", { id: toastId });
+        setIsDeleting(false);
+        return;
+      }
       toast.success("Banco eliminado correctamente", { id: toastId });
       router.push("/");
     } catch {

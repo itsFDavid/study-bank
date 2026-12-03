@@ -3,22 +3,20 @@ import QuizRunner from "@/components/QuizRunner";
 import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getSessionUser } from "@/lib/session";
+import { QUIZ_SIZE } from "@/lib/quiz";
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
 
-interface CustomSessionUser {
-  id: string;
-}
-
+// Lo que viaja al navegador: NUNCA incluye las respuestas correctas,
+// solo cuántas hay (para saber si es de selección múltiple).
 interface QuizQuestionData {
   id: string;
   questionText: string;
   options: string[];
-  answers: string[];
+  answerCount: number;
 }
 
 // Algoritmo puro de mezcla Fisher-Yates (Fuertemente Tipado)
@@ -35,16 +33,8 @@ function shuffleArray<T>(array: T[]): T[] {
 
 export default async function QuizPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await getServerSession(authOptions);
-  const currentUserId: string | undefined = (
-    session?.user as CustomSessionUser | undefined
-  )?.id;
+  const user = await getSessionUser();
 
-  if (!currentUserId) {
-    return redirect("/");
-  }
-
-  // Consulta relacional estricta optimizada mediante select selectivo
   const bank = await prisma.bank.findUnique({
     where: { id },
     select: {
@@ -57,20 +47,27 @@ export default async function QuizPage({ params }: PageProps) {
       timeLimit: true,
       userId: true,
       questions: {
-        select: {
-          id: true,
-          questionText: true,
-          options: true,
-          answers: true,
-        },
+        select: { id: true, questionText: true, options: true, answers: true },
       },
     },
   });
 
   if (!bank) return notFound();
 
+  // Control de acceso del lado del servidor
+  const isOwner = bank.userId === user?.id;
+  if (!bank.isPublic && !isOwner) {
+    return redirect("/");
+  }
+
+  // Banco público sin sesión: la página del banco crea el usuario temporal
+  // al pulsar "Iniciar cuestionario" y regresa aquí.
+  if (!user) {
+    return redirect(`/bank/${id}`);
+  }
+
   const attemptCount = await prisma.attempt.count({
-    where: { bankId: id, userId: currentUserId },
+    where: { bankId: id, userId: user.id },
   });
 
   if (bank.maxAttempts > 0 && attemptCount >= bank.maxAttempts) {
@@ -98,12 +95,6 @@ export default async function QuizPage({ params }: PageProps) {
     );
   }
   
-  // Control de Acceso del Lado del Servidor (Cierre de seguridad estricto)
-  const isOwner = bank.userId === currentUserId;
-  if (!bank.isPublic && !isOwner) {
-    return redirect("/");
-  }
-
   // Validación semántica de registros existentes
   if (bank.questions.length === 0) {
     return (
@@ -125,11 +116,15 @@ export default async function QuizPage({ params }: PageProps) {
     );
   }
 
-  // Mezcla y segmentación de datos limitada a 60 reactivos
-  const shuffledQuestions: QuizQuestionData[] = shuffleArray<QuizQuestionData>(
-    bank.questions,
-  );
-  const selectedQuestions: QuizQuestionData[] = shuffledQuestions.slice(0, 60);
+  // Mezcla, recorte y limpieza: las respuestas correctas se quedan en el servidor
+  const selectedQuestions: QuizQuestionData[] = shuffleArray(bank.questions)
+    .slice(0, QUIZ_SIZE)
+    .map((q) => ({
+      id: q.id,
+      questionText: q.questionText,
+      options: q.options,
+      answerCount: q.answers.length,
+    }));
 
   return (
     <div className="min-h-screen bg-slate-50 py-8 px-4 font-sans">
@@ -146,8 +141,7 @@ export default async function QuizPage({ params }: PageProps) {
       <QuizRunner
         questions={selectedQuestions}
         bankId={bank.id}
-        allowReviews={bank.allowReviews}
-        maxAttempts={bank.maxAttempts}
+        canReview={bank.allowReviews && !user.isGuest && !isOwner}
         allowRevealKey={bank.allowRevealKey}
         timeLimit={bank.timeLimit}
       />
