@@ -19,16 +19,25 @@ export const authOptions: NextAuthOptions = {
       name: "Invitado",
       credentials: {},
       async authorize() {
-        const ip = await getClientIp();
-        const allowed = await checkLimit(guestLimiter, ip);
-        if (!allowed) return null;
+        try {
+          const ip = await getClientIp();
+          const allowed = await checkLimit(guestLimiter, ip);
+          if (!allowed) {
+            console.warn("[guest] rate limit alcanzado para IP:", ip);
+            return null;
+          }
 
-        const suffix = randomBytes(3).toString("hex").toUpperCase();
-        const guest = await prisma.user.create({
-          data: { name: `Invitado-${suffix}`, isGuest: true },
-          select: { id: true, name: true },
-        });
-        return { id: guest.id, name: guest.name, email: null, image: null, isGuest: true };
+          const suffix = randomBytes(3).toString("hex").toUpperCase();
+          const guest = await prisma.user.create({
+            data: { name: `Invitado-${suffix}`, isGuest: true },
+            select: { id: true, name: true },
+          });
+          return { id: guest.id, name: guest.name, email: null, image: null, isGuest: true };
+        } catch (error) {
+          // Sin este log, un fallo (p. ej. migración pendiente) solo se ve como "no se pudo crear la sesión"
+          console.error("[guest] No se pudo crear el usuario temporal:", error);
+          return null;
+        }
       },
     }),
   ],
