@@ -9,6 +9,8 @@ interface StartQuizButtonProps {
   bankId: string;
   /** El servidor ya sabe si hay sesión (Google o invitado). */
   hasSession: boolean;
+  /** Ya tiene un intento en curso: se retoma en vez de empezar uno nuevo. */
+  hasActiveSession?: boolean;
   /** Banco sin preguntas. */
   disabled?: boolean;
 }
@@ -20,6 +22,7 @@ interface StartQuizButtonProps {
 export default function StartQuizButton({
   bankId,
   hasSession,
+  hasActiveSession = false,
   disabled = false,
 }: StartQuizButtonProps) {
   const [loading, setLoading] = useState(false);
@@ -70,7 +73,7 @@ export default function StartQuizButton({
       ) : (
         <Play size={12} className="fill-white" />
       )}
-      Iniciar cuestionario
+      {hasActiveSession ? "Continuar cuestionario" : "Iniciar cuestionario"}
     </button>
   );
 }

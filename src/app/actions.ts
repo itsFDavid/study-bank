@@ -4,9 +4,11 @@ import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
 import { getSessionUser, type SessionUser } from "@/lib/session";
-import { attemptLimiter, checkLimit, mutationLimiter } from "@/lib/ratelimit";
+import { attemptLimiter, checkLimit, mutationLimiter, progressLimiter } from "@/lib/ratelimit";
 import { getClientIp } from "@/lib/get-ip";
-import { QUIZ_SIZE } from "@/lib/quiz";
+import { isPastDeadline } from "@/lib/quiz";
+import { readAnswers } from "@/lib/quiz-session";
+import { Prisma } from "@prisma/client";
 
 // =====================================================
 // TIPOS DE RETORNO
@@ -31,6 +33,8 @@ export type AttemptResult =
       correctCount: number;
       totalQ: number;
       answeredQ: number;
+      /** Respuestas que el servidor usó para calificar (pueden diferir de las del cliente si venció el tiempo). */
+      answers: Record<string, string[]>;
       results: Record<string, QuestionResult>;
     }
   | ActionError;
@@ -60,10 +64,17 @@ const bankSettingsSchema = z.object({
   maxAttempts: z.number().int().min(0).max(100).default(0),
 });
 
-const attemptSchema = z.object({
-  bankId: z.string().min(1),
-  questionIds: z.array(z.string().min(1)).min(1).max(QUIZ_SIZE),
-  answers: z.record(z.string(), z.array(z.string().max(1000)).max(10)),
+const answersSchema = z.record(z.string(), z.array(z.string().max(1000)).max(10));
+
+const submitSchema = z.object({
+  sessionId: z.string().min(1),
+  answers: answersSchema,
+});
+
+const progressSchema = z.object({
+  sessionId: z.string().min(1),
+  answers: answersSchema,
+  currentIndex: z.number().int().min(0).max(1000),
 });
 
 // =====================================================
@@ -277,15 +288,64 @@ export async function updateBank(bankId: string, formData: FormData): Promise<Ac
 }
 
 // =====================================================
-// ATTEMPTS — la calificación ocurre en el servidor
+// ATTEMPTS — el servidor controla el intento, el tiempo y la calificación
 // =====================================================
+
 /**
- * Recibe SOLO lo que respondió la persona y califica contra la BD.
- * El cliente nunca conoce las respuestas correctas antes de enviar.
+ * Guarda el avance del intento en curso (respuestas + pregunta actual).
+ * Permite retomar tras recargar. Si el tiempo ya venció no guarda nada.
+ */
+export async function saveProgress(
+  sessionId: string,
+  answers: Record<string, string[]>,
+  currentIndex: number,
+): Promise<ActionResult> {
+  try {
+    const user = await requireAnyUser();
+    const allowed = await checkLimit(progressLimiter, user.id);
+    if (!allowed) return { success: false, error: "Demasiados guardados. Espera un momento." };
+
+    const input = progressSchema.parse({ sessionId, answers, currentIndex });
+
+    const session = await prisma.quizSession.findUnique({
+      where: { id: input.sessionId },
+      select: { userId: true, questionIds: true, expiresAt: true },
+    });
+    if (!session || session.userId !== user.id) {
+      return { success: false, error: "Intento no encontrado." };
+    }
+    if (isPastDeadline(session.expiresAt)) {
+      return { success: false, error: "El tiempo de este intento terminó." };
+    }
+
+    // Solo se guardan respuestas de preguntas que pertenecen a este intento
+    const valid = new Set(session.questionIds);
+    const clean: Record<string, string[]> = {};
+    for (const [id, given] of Object.entries(input.answers)) {
+      if (valid.has(id)) clean[id] = given;
+    }
+
+    await prisma.quizSession.update({
+      where: { id: input.sessionId },
+      data: {
+        answers: clean as Prisma.InputJsonObject,
+        currentIndex: Math.min(input.currentIndex, Math.max(0, session.questionIds.length - 1)),
+      },
+    });
+
+    return { success: true };
+  } catch (error) {
+    return handleActionError(error);
+  }
+}
+
+/**
+ * Cierra el intento en curso: califica en el servidor, registra el Attempt y
+ * elimina la sesión. Si el tiempo ya venció (con margen), ignora lo que envía el
+ * cliente y califica el último progreso guardado.
  */
 export async function submitAttempt(
-  bankId: string,
-  questionIds: string[],
+  sessionId: string,
   answers: Record<string, string[]>,
 ): Promise<AttemptResult> {
   try {
@@ -297,59 +357,54 @@ export async function submitAttempt(
       return { success: false, error: "Demasiados intentos registrados. Intenta más tarde." };
     }
 
-    const input = attemptSchema.parse({ bankId, questionIds, answers });
+    const input = submitSchema.parse({ sessionId, answers });
 
-    const bank = await prisma.bank.findUnique({
-      where: { id: input.bankId },
+    const session = await prisma.quizSession.findUnique({
+      where: { id: input.sessionId },
       select: {
-        isPublic: true,
+        id: true,
         userId: true,
-        maxAttempts: true,
-        allowRevealKey: true,
-        _count: { select: { questions: true } },
+        bankId: true,
+        questionIds: true,
+        answers: true,
+        expiresAt: true,
+        bank: { select: { isPublic: true, userId: true, allowRevealKey: true } },
       },
     });
-    if (!bank) return { success: false, error: "Banco no encontrado." };
+    if (!session || session.userId !== user.id) {
+      return {
+        success: false,
+        error: "Este intento ya fue enviado o ya no existe. Vuelve al banco para iniciar uno nuevo.",
+      };
+    }
 
-    // Misma regla de acceso que la página del quiz
-    if (!bank.isPublic && bank.userId !== user.id) {
+    if (!session.bank.isPublic && session.bank.userId !== user.id) {
       return { success: false, error: "FORBIDDEN: Este banco es privado." };
     }
 
-    // El invitado pudo ser eliminado por la limpieza periódica
-    const dbUser = await prisma.user.findUnique({ where: { id: user.id }, select: { id: true } });
-    if (!dbUser) {
-      return { success: false, error: "Tu sesión temporal expiró. Vuelve al banco e inicia el cuestionario otra vez." };
-    }
-
-    if (bank.maxAttempts > 0) {
-      const previous = await prisma.attempt.count({ where: { bankId: input.bankId, userId: user.id } });
-      if (previous >= bank.maxAttempts) {
-        return { success: false, error: "Has alcanzado el límite de intentos para este banco." };
-      }
-    }
-
-    // El simulacro debe cubrir todas sus preguntas: evita enviar solo las que se adivinaron
-    const ids = [...new Set(input.questionIds)];
-    if (ids.length !== input.questionIds.length || ids.length < Math.min(QUIZ_SIZE, bank._count.questions)) {
-      return { success: false, error: "El cuestionario enviado está incompleto. Reinícialo e inténtalo de nuevo." };
-    }
+    // Tiempo agotado: manda el progreso guardado en el servidor, no lo del cliente
+    const effective = isPastDeadline(session.expiresAt)
+      ? readAnswers(session.answers)
+      : input.answers;
 
     const questions = await prisma.question.findMany({
-      where: { id: { in: ids }, bankId: input.bankId },
+      where: { id: { in: session.questionIds }, bankId: session.bankId },
       select: { id: true, options: true, answers: true },
     });
-    if (questions.length !== ids.length) {
-      return { success: false, error: "El banco cambió mientras respondías. Reinicia el cuestionario." };
+    if (questions.length === 0) {
+      await prisma.quizSession.deleteMany({ where: { id: session.id } });
+      return { success: false, error: "Las preguntas de este intento ya no existen." };
     }
 
     const results: Record<string, QuestionResult> = {};
+    const gradedAnswers: Record<string, string[]> = {};
     let correctCount = 0;
     let answeredQ = 0;
 
     for (const q of questions) {
       // Solo cuentan las opciones que existen en la pregunta
-      const given = [...new Set((input.answers[q.id] ?? []).filter((a) => q.options.includes(a)))];
+      const given = [...new Set((effective[q.id] ?? []).filter((a) => q.options.includes(a)))];
+      gradedAnswers[q.id] = given;
       if (given.length > 0) answeredQ++;
 
       const correct = given.length === q.answers.length && given.every((a) => q.answers.includes(a));
@@ -357,19 +412,25 @@ export async function submitAttempt(
 
       results[q.id] = correct
         ? { correct: true }
-        : { correct: false, ...(bank.allowRevealKey ? { key: q.answers } : {}) };
+        : { correct: false, ...(session.bank.allowRevealKey ? { key: q.answers } : {}) };
     }
 
     const totalQ = questions.length;
     const score = Math.round((correctCount / totalQ) * 100);
 
-    await prisma.attempt.create({
-      data: { userId: user.id, bankId: input.bankId, score, totalQ, answeredQ },
-    });
+    // Atómico: si dos envíos llegan a la vez, solo uno borra la sesión y registra el intento
+    await prisma.$transaction([
+      prisma.attempt.create({
+        data: { userId: user.id, bankId: session.bankId, score, totalQ, answeredQ },
+      }),
+      prisma.quizSession.delete({ where: { id: session.id } }),
+    ]);
 
-    revalidatePath(`/bank/${input.bankId}`);
-    return { success: true, score, correctCount, totalQ, answeredQ, results };
+    return { success: true, score, correctCount, totalQ, answeredQ, answers: gradedAnswers, results };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+      return { success: false, error: "Este intento ya fue enviado." };
+    }
     return handleActionError(error);
   }
 }

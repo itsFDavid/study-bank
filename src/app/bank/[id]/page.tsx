@@ -67,6 +67,14 @@ export default async function BankPage({ params, searchParams }: BankPageProps) 
       })
     : null;
 
+  // Intento en curso de esta persona (para mostrar "Continuar")
+  const activeSession = currentUserId
+    ? await prisma.quizSession.findUnique({
+        where: { userId_bankId: { userId: currentUserId, bankId: resolvedParams.id } },
+        select: { id: true },
+      })
+    : null;
+
   // 2. Paginación (con la página acotada al rango real)
   const totalItems = bankInfo._count.questions;
   const totalPages = Math.max(1, Math.ceil(totalItems / currentLimit));
@@ -188,6 +196,7 @@ export default async function BankPage({ params, searchParams }: BankPageProps) 
           <StartQuizButton
             bankId={bankInfo.id}
             hasSession={hasSession}
+            hasActiveSession={!!activeSession}
             disabled={totalItems === 0}
           />
         </div>

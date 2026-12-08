@@ -22,6 +22,7 @@ model User {
   reviews       Review[]  // Reseñas escritas por este usuario
 
   attempts Attempt[] // Intentos realizados por este usuario
+  quizSessions QuizSession[] // Intentos en curso
 
   @@index([isGuest, createdAt]) // Para la limpieza periódica de invitados
 }
@@ -46,6 +47,7 @@ model Bank {
   questions     Question[] // Relación 1 a muchos con borrado en cascada
   reviews       Review[]   // Relación 1 a muchos para comentarios y ratings
   attempts      Attempt[]  // Relación con intentos
+  quizSessions  QuizSession[] // Intentos en curso
   
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
@@ -61,6 +63,25 @@ model Attempt {
   completedAt DateTime @default(now())
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   bank        Bank     @relation(fields: [bankId], references: [id], onDelete: Cascade)
+}
+
+// Intento EN CURSO. El servidor es la fuente de verdad del tiempo y del progreso:
+// sobrevive a recargas y se elimina al enviar el intento. Uno por usuario y banco.
+model QuizSession {
+  id           String    @id @default(cuid())
+  userId       String
+  bankId       String
+  questionIds  String[]  // Orden fijo del simulacro (ya mezclado)
+  answers      Json      @default("{}") // { [questionId]: string[] } guardado como progreso
+  currentIndex Int       @default(0)
+  startedAt    DateTime  @default(now())
+  expiresAt    DateTime? // null = sin límite de tiempo
+  updatedAt    DateTime  @updatedAt
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bank         Bank      @relation(fields: [bankId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, bankId])
+  @@index([updatedAt])
 }
 
 // La Pregunta individual (Se mantiene igual para no romper tus componentes)

@@ -8,6 +8,7 @@ const globalForRedis = global as unknown as {
   reviewLimiter: RateLimiterRedis;
   attemptLimiter: RateLimiterRedis;
   guestLimiter: RateLimiterRedis;
+  progressLimiter: RateLimiterRedis;
 };
 
 // 2. Instanciar el cliente de ioredis (se conecta automáticamente)
@@ -53,6 +54,16 @@ export const guestLimiter =
     duration: 3600,
   });
 
+// Guardado de progreso del quiz (con debounce en el cliente): por usuario
+export const progressLimiter =
+  globalForRedis.progressLimiter ||
+  new RateLimiterRedis({
+    storeClient: redisClient,
+    keyPrefix: "rl:progress",
+    points: 120,
+    duration: 60,
+  });
+
 // 4. Guardar en global si estamos en desarrollo
 if (process.env.NODE_ENV !== "production") {
   globalForRedis.redisClient = redisClient;
@@ -60,6 +71,7 @@ if (process.env.NODE_ENV !== "production") {
   globalForRedis.reviewLimiter = reviewLimiter;
   globalForRedis.attemptLimiter = attemptLimiter;
   globalForRedis.guestLimiter = guestLimiter;
+  globalForRedis.progressLimiter = progressLimiter;
 }
 
 // Helper tipado para consumir un punto

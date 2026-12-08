@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   Check,
@@ -14,7 +15,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import SubmitReviewForm from "./SubmitReviewForm";
-import { submitAttempt, type AttemptResult } from "@/app/actions";
+import { submitAttempt, saveProgress, type AttemptResult } from "@/app/actions";
 import { useRouter } from "next/navigation";
 
 // Las respuestas correctas NO llegan al navegador: se califican en el servidor.
@@ -28,30 +29,50 @@ interface QuizQuestion {
 type SuccessfulAttempt = Extract<AttemptResult, { success: true }>;
 
 interface QuizRunnerProps {
+  /** Intento en curso guardado en el servidor */
+  sessionId: string;
   questions: QuizQuestion[];
   bankId: string;
   canReview: boolean;
   allowRevealKey: boolean;
-  timeLimit: number;
+  /** Respuestas guardadas al retomar un intento */
+  initialAnswers: Record<string, string[]>;
+  initialIndex: number;
+  /** Segundos restantes según el reloj del servidor; null = sin límite de tiempo */
+  initialSecondsRemaining: number | null;
+  /** true si se está retomando un intento que ya tenía avance */
+  resumed: boolean;
 }
 
+const SAVE_DEBOUNCE_MS = 700;
+
 export default function QuizRunner({
+  sessionId,
   questions,
   bankId,
   canReview,
   allowRevealKey,
-  timeLimit,
+  initialAnswers,
+  initialIndex,
+  initialSecondsRemaining,
+  resumed,
 }: QuizRunnerProps) {
   // --- STATE CON TIPADO ESTRICTO ---
-  const [currentIndex, setCurrentIndex] = useState<number>(0);
-  const [selectedOptions, setSelectedOptions] = useState<string[]>([]);
-  const [userAnswers, setUserAnswers] = useState<Record<string, string[]>>({});
-  const [isFinished, setIsFinished] = useState<boolean>(false);
-
-  // Timer State (60 minutes = 3600 seconds)
-  const [timeRemaining, setTimeRemaining] = useState<number>(
-    timeLimit > 0 ? timeLimit * 60 : 0,
+  const [currentIndex, setCurrentIndex] = useState<number>(initialIndex);
+  const [selectedOptions, setSelectedOptions] = useState<string[]>(
+    initialAnswers[questions[initialIndex]?.id] ?? [],
   );
+  const [userAnswers, setUserAnswers] =
+    useState<Record<string, string[]>>(initialAnswers);
+  const [isFinished, setIsFinished] = useState<boolean>(false);
+  const [isRestarting, setIsRestarting] = useState<boolean>(false);
+
+  // Tiempo restante: arranca con lo que dice el servidor y se recalcula contra una
+  // fecha límite fija, así no se desfasa si la pestaña queda en segundo plano.
+  const [timeRemaining, setTimeRemaining] = useState<number | null>(
+    initialSecondsRemaining,
+  );
+  const hasTimer = timeRemaining !== null;
 
   const currentQuestion = questions[currentIndex];
   const progressPercentage = currentQuestion
@@ -67,32 +88,29 @@ export default function QuizRunner({
 
   // --- TIMER LOGIC ---
   useEffect(() => {
-    // Si no hay límite de tiempo o ya terminó, no iniciar timer
-    if (isFinished || timeLimit === 0) return;
+    if (isFinished || initialSecondsRemaining === null) return;
 
-    const interval = setInterval(() => {
-      setTimeRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const deadline = Date.now() + initialSecondsRemaining * 1000;
+    const tick = () =>
+      setTimeRemaining(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
 
+    const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [isFinished, timeLimit]);
+  }, [isFinished, initialSecondsRemaining]);
+
+  // Aviso al retomar un intento
+  useEffect(() => {
+    if (resumed) {
+      toast.info("Retomaste tu intento donde lo dejaste.");
+    }
+  }, [resumed]);
 
   // Envía las respuestas; el servidor califica y devuelve el resultado
   const submit = async (answers: Record<string, string[]>) => {
     setIsSubmittingAttempt(true);
     setSubmitError(null);
     try {
-      const res = await submitAttempt(
-        bankId,
-        questions.map((q) => q.id),
-        answers,
-      );
+      const res = await submitAttempt(sessionId, answers);
       if (!res.success) {
         setSubmitError(
           res.error || "No se pudo registrar el intento en el historial.",
@@ -117,7 +135,7 @@ export default function QuizRunner({
 
   // Observador independiente para disparar el fin del examen cuando el tiempo llega a 0
   useEffect(() => {
-    if (timeLimit > 0 && timeRemaining === 0 && !isFinished) {
+    if (timeRemaining === 0 && !isFinished) {
       // Incluye la selección de la pregunta actual, que aún no se había confirmado
       const merged = currentQuestion
         ? { ...userAnswers, [currentQuestion.id]: selectedOptions }
@@ -126,7 +144,35 @@ export default function QuizRunner({
       const timeout = setTimeout(() => handleFinish(merged), 0);
       return () => clearTimeout(timeout);
     }
-  }, [timeRemaining, isFinished, timeLimit, userAnswers, selectedOptions]);
+  }, [timeRemaining, isFinished, userAnswers, selectedOptions]);
+
+  // --- GUARDADO DE PROGRESO (debounce) ---
+  const lastSaved = useRef<string>(
+    JSON.stringify([initialAnswers, initialIndex]),
+  );
+  useEffect(() => {
+    if (isFinished || !currentQuestion) return;
+    const merged = { ...userAnswers, [currentQuestion.id]: selectedOptions };
+    const snapshot = JSON.stringify([merged, currentIndex]);
+    if (snapshot === lastSaved.current) return;
+
+    const timeout = setTimeout(async () => {
+      try {
+        const res = await saveProgress(sessionId, merged, currentIndex);
+        if (res.success) lastSaved.current = snapshot;
+      } catch {
+        // Sin conexión: se reintenta con el siguiente cambio; el envío final no depende de esto
+      }
+    }, SAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timeout);
+  }, [
+    userAnswers,
+    selectedOptions,
+    currentIndex,
+    isFinished,
+    sessionId,
+    currentQuestion,
+  ]);
 
   // Format seconds to MM:SS
   const formatTime = (seconds: number): string => {
@@ -158,8 +204,9 @@ export default function QuizRunner({
     setUserAnswers(newAnswers);
 
     if (currentIndex < questions.length - 1) {
+      const nextQuestion = questions[currentIndex + 1];
       setCurrentIndex((prev) => prev + 1);
-      setSelectedOptions([]);
+      setSelectedOptions(newAnswers[nextQuestion.id] ?? []);
     } else {
       await handleFinish(newAnswers);
     }
@@ -167,15 +214,9 @@ export default function QuizRunner({
 
   // --- HELPERS ---
   const resetQuiz = () => {
-    setCurrentIndex(0);
-    setUserAnswers({});
-    setTimeRemaining(timeLimit > 0 ? timeLimit * 60 : 0);
-    setIsFinished(false);
-    setSelectedOptions([]);
-    setResult(null);
-    setSubmitError(null);
-    setIsSubmittingAttempt(false);
-    // Nuevo orden aleatorio y revalida el límite de intentos en el servidor
+    // El servidor crea un intento nuevo (nuevo orden, nuevo tiempo) y revalida el
+    // límite de intentos; el componente se remonta solo porque cambia su `key`.
+    setIsRestarting(true);
     router.refresh();
   };
 
@@ -277,7 +318,7 @@ export default function QuizRunner({
           {/* QUESTION REVIEW */}
           <div className="divide-y divide-slate-100">
             {questions.map((q, i) => {
-              const uAnswers = userAnswers[q.id] || [];
+              const uAnswers = result.answers[q.id] || [];
               const questionResult = result.results[q.id];
               const isCorrect = questionResult?.correct ?? false;
               const correctKey = questionResult?.key;
@@ -387,9 +428,14 @@ export default function QuizRunner({
             </button>
             <button
               onClick={resetQuiz}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+              disabled={isRestarting}
+              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
             >
-              <RotateCcw size={16} />
+              {isRestarting ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : (
+                <RotateCcw size={16} />
+              )}
               Retake Examination
             </button>
           </div>
@@ -444,13 +490,13 @@ export default function QuizRunner({
 
         {/* COLUMNA DERECHA: Timer (Alineado al final) */}
         <div className="flex justify-end">
-          {timeLimit > 0 ? (
+          {hasTimer ? (
             <div
               className={cn(
                 "flex items-center gap-2 font-mono text-sm md:text-base font-medium px-3 py-1 rounded-md bg-slate-50 border border-slate-100",
-                timeRemaining < 60
+                (timeRemaining ?? 0) < 60
                   ? "text-rose-600 bg-rose-50 border-rose-100"
-                  : timeRemaining < 300
+                  : (timeRemaining ?? 0) < 300
                     ? "text-amber-600 bg-amber-50 border-amber-100"
                     : "text-slate-900",
               )}
@@ -458,10 +504,10 @@ export default function QuizRunner({
               <Clock
                 size={16}
                 className={
-                  timeRemaining < 60 ? "text-rose-500" : "text-slate-400"
+                  (timeRemaining ?? 0) < 60 ? "text-rose-500" : "text-slate-400"
                 }
               />
-              {formatTime(timeRemaining)}
+              {formatTime(timeRemaining ?? 0)}
             </div>
           ) : (
             <div /> // espacio vacío para mantener el grid de 3 columnas
