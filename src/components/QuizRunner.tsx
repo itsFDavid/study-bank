@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
   Check,
@@ -10,151 +11,168 @@ import {
   AlertTriangle,
   Clock,
   LogOut,
+  Loader2,
 } from "lucide-react";
 import Link from "next/link";
-import { useSession } from "next-auth/react";
 import SubmitReviewForm from "./SubmitReviewForm";
-import { submitAttempt } from "@/app/actions";
-import { toast } from "sonner";
+import { submitAttempt, saveProgress, type AttemptResult } from "@/app/actions";
 import { useRouter } from "next/navigation";
 
-// Interfaces de tipos estrictos
+// Las respuestas correctas NO llegan al navegador: se califican en el servidor.
 interface QuizQuestion {
   id: string;
   questionText: string;
   options: string[];
-  answers: string[];
+  answerCount: number;
 }
+
+type SuccessfulAttempt = Extract<AttemptResult, { success: true }>;
 
 interface QuizRunnerProps {
+  /** Intento en curso guardado en el servidor */
+  sessionId: string;
   questions: QuizQuestion[];
   bankId: string;
-  allowReviews: boolean;
-  maxAttempts: number;
+  canReview: boolean;
   allowRevealKey: boolean;
-  timeLimit: number;
+  /** Respuestas guardadas al retomar un intento */
+  initialAnswers: Record<string, string[]>;
+  initialIndex: number;
+  /** Segundos restantes según el reloj del servidor; null = sin límite de tiempo */
+  initialSecondsRemaining: number | null;
+  /** true si se está retomando un intento que ya tenía avance */
+  resumed: boolean;
 }
 
-interface CustomSessionUser {
-  id: string;
-}
+const SAVE_DEBOUNCE_MS = 700;
 
 export default function QuizRunner({
+  sessionId,
   questions,
   bankId,
-  allowReviews,
-  maxAttempts,
+  canReview,
   allowRevealKey,
-  timeLimit,
+  initialAnswers,
+  initialIndex,
+  initialSecondsRemaining,
+  resumed,
 }: QuizRunnerProps) {
-  const { data: session } = useSession();
-  const user = session?.user as CustomSessionUser | undefined;
-  const userId: string | undefined = user?.id;
-
   // --- STATE CON TIPADO ESTRICTO ---
-  const [currentIndex, setCurrentIndex] = useState<number>(0);
-  const [selectedOptions, setSelectedOptions] = useState<string[]>([]);
-  const [userAnswers, setUserAnswers] = useState<Record<string, string[]>>({});
-  const [isFinished, setIsFinished] = useState<boolean>(false);
-
-  // Timer State (60 minutes = 3600 seconds)
-  const [timeRemaining, setTimeRemaining] = useState<number>(
-    timeLimit > 0 ? timeLimit * 60 : 0,
+  const [currentIndex, setCurrentIndex] = useState<number>(initialIndex);
+  const [selectedOptions, setSelectedOptions] = useState<string[]>(
+    initialAnswers[questions[initialIndex]?.id] ?? [],
   );
+  const [userAnswers, setUserAnswers] =
+    useState<Record<string, string[]>>(initialAnswers);
+  const [isFinished, setIsFinished] = useState<boolean>(false);
+  const [isRestarting, setIsRestarting] = useState<boolean>(false);
+
+  // Tiempo restante: arranca con lo que dice el servidor y se recalcula contra una
+  // fecha límite fija, así no se desfasa si la pestaña queda en segundo plano.
+  const [timeRemaining, setTimeRemaining] = useState<number | null>(
+    initialSecondsRemaining,
+  );
+  const hasTimer = timeRemaining !== null;
 
   const currentQuestion = questions[currentIndex];
   const progressPercentage = currentQuestion
     ? ((currentIndex + 1) / questions.length) * 100
     : 100;
-  const isMultiSelect = currentQuestion?.answers.length > 1;
+  const isMultiSelect = (currentQuestion?.answerCount ?? 0) > 1;
 
   const router = useRouter();
-  const [attemptSubmitted, setAttemptSubmitted] = useState<boolean>(false);
   const [isSubmittingAttempt, setIsSubmittingAttempt] =
     useState<boolean>(false);
-
-  const [finalScore, setFinalScore] = useState<number>(0);
-  const [finalCorrectCount, setFinalCorrectCount] = useState<number>(0);
-  const [reviewMode, setReviewMode] = useState<boolean>(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [result, setResult] = useState<SuccessfulAttempt | null>(null);
 
   // --- TIMER LOGIC ---
   useEffect(() => {
-    // Si no hay límite de tiempo o ya terminó, no iniciar timer
-    if (isFinished || timeLimit === 0) return;
+    if (isFinished || initialSecondsRemaining === null) return;
 
-    const interval = setInterval(() => {
-      setTimeRemaining((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+    const deadline = Date.now() + initialSecondsRemaining * 1000;
+    const tick = () =>
+      setTimeRemaining(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
 
+    const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
-  }, [isFinished, timeLimit]);
+  }, [isFinished, initialSecondsRemaining]);
 
-  // Observador independiente para disparar el fin del examen cuando el tiempo llega a 0
+  // Aviso al retomar un intento
   useEffect(() => {
-    if (
-      timeLimit > 0 &&
-      timeRemaining === 0 &&
-      !isFinished &&
-      !isSubmittingAttempt
-    ) {
-      handleFinish(userAnswers);
+    if (resumed) {
+      toast.info("Retomaste tu intento donde lo dejaste.");
     }
-  }, [timeRemaining, isFinished, timeLimit, isSubmittingAttempt, userAnswers]);
+  }, [resumed]);
+
+  // Envía las respuestas; el servidor califica y devuelve el resultado
+  const submit = async (answers: Record<string, string[]>) => {
+    setIsSubmittingAttempt(true);
+    setSubmitError(null);
+    try {
+      const res = await submitAttempt(sessionId, answers);
+      if (!res.success) {
+        setSubmitError(
+          res.error || "No se pudo registrar el intento en el historial.",
+        );
+        return;
+      }
+      setResult(res);
+    } catch {
+      setSubmitError("No se pudo conectar con el servidor. Intenta de nuevo.");
+    } finally {
+      setIsSubmittingAttempt(false);
+    }
+  };
 
   const handleFinish = async (
     finalAnswers: Record<string, string[]> = userAnswers,
   ) => {
-    // Evitar múltiples ejecuciones simultáneas
-    if (isSubmittingAttempt || attemptSubmitted) return;
-
-    // 1. Bloquear la UI y finalizar el examen INMEDIATAMENTE de forma síncrona
-    setIsSubmittingAttempt(true);
+    if (isFinished) return;
     setIsFinished(true);
-
-    const answeredQ = Object.keys(finalAnswers).length;
-    let correctCount = 0;
-    questions.forEach((q) => {
-      const u = finalAnswers[q.id] || [];
-      if (
-        u.length === q.answers.length &&
-        u.every((a) => q.answers.includes(a))
-      ) {
-        correctCount++;
-      }
-    });
-    const score = Math.round((correctCount / questions.length) * 100);
-
-    // 2. Guardar el puntaje en el estado para que la pantalla de resultados pueda renderizarse
-    setFinalScore(score);
-    setFinalCorrectCount(correctCount);
-
-    // 3. Enviar la petición asíncrona al servidor
-    const result = await submitAttempt(
-      bankId,
-      score,
-      questions.length,
-      answeredQ,
-    );
-
-    // 4. Manejar la respuesta del servidor
-    if (!result.success) {
-      toast.error(
-        result.error || "No se pudo registrar el intento en el historial.",
-      );
-      setIsSubmittingAttempt(false);
-      // El usuario ya está en la pantalla de resultados gracias al setIsFinished(true) superior
-      return;
-    }
-
-    setAttemptSubmitted(true);
-    setIsSubmittingAttempt(false);
+    await submit(finalAnswers);
   };
+
+  // Observador independiente para disparar el fin del examen cuando el tiempo llega a 0
+  useEffect(() => {
+    if (timeRemaining === 0 && !isFinished) {
+      // Incluye la selección de la pregunta actual, que aún no se había confirmado
+      const merged = currentQuestion
+        ? { ...userAnswers, [currentQuestion.id]: selectedOptions }
+        : userAnswers;
+      // Diferido un tick para no actualizar estado de forma síncrona dentro del efecto
+      const timeout = setTimeout(() => handleFinish(merged), 0);
+      return () => clearTimeout(timeout);
+    }
+  }, [timeRemaining, isFinished, userAnswers, selectedOptions]);
+
+  // --- GUARDADO DE PROGRESO (debounce) ---
+  const lastSaved = useRef<string>(
+    JSON.stringify([initialAnswers, initialIndex]),
+  );
+  useEffect(() => {
+    if (isFinished || !currentQuestion) return;
+    const merged = { ...userAnswers, [currentQuestion.id]: selectedOptions };
+    const snapshot = JSON.stringify([merged, currentIndex]);
+    if (snapshot === lastSaved.current) return;
+
+    const timeout = setTimeout(async () => {
+      try {
+        const res = await saveProgress(sessionId, merged, currentIndex);
+        if (res.success) lastSaved.current = snapshot;
+      } catch {
+        // Sin conexión: se reintenta con el siguiente cambio; el envío final no depende de esto
+      }
+    }, SAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timeout);
+  }, [
+    userAnswers,
+    selectedOptions,
+    currentIndex,
+    isFinished,
+    sessionId,
+    currentQuestion,
+  ]);
 
   // Format seconds to MM:SS
   const formatTime = (seconds: number): string => {
@@ -186,8 +204,9 @@ export default function QuizRunner({
     setUserAnswers(newAnswers);
 
     if (currentIndex < questions.length - 1) {
+      const nextQuestion = questions[currentIndex + 1];
       setCurrentIndex((prev) => prev + 1);
-      setSelectedOptions([]);
+      setSelectedOptions(newAnswers[nextQuestion.id] ?? []);
     } else {
       await handleFinish(newAnswers);
     }
@@ -195,15 +214,10 @@ export default function QuizRunner({
 
   // --- HELPERS ---
   const resetQuiz = () => {
-    setCurrentIndex(0);
-    setUserAnswers({});
-    setTimeRemaining(timeLimit > 0 ? timeLimit * 60 : 0);
-    setIsFinished(false);
-    setFinalScore(0);
-    setFinalCorrectCount(0);
-    setReviewMode(false);
-    setIsSubmittingAttempt(false);
-    setAttemptSubmitted(false);
+    // El servidor crea un intento nuevo (nuevo orden, nuevo tiempo) y revalida el
+    // límite de intentos; el componente se remonta solo porque cambia su `key`.
+    setIsRestarting(true);
+    router.refresh();
   };
 
   if (!currentQuestion && !isFinished) {
@@ -217,16 +231,48 @@ export default function QuizRunner({
   }
 
   // --- RESULTS SCREEN ---
-  if (isFinished) {
-    let correctCount = 0;
-    questions.forEach((q) => {
-      const u = userAnswers[q.id] || [];
-      const c = q.answers;
-      if (u.length === c.length && u.every((ans) => c.includes(ans)))
-        correctCount++;
-    });
+  if (isFinished && !result) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 font-sans">
+        <div className="bg-white border border-slate-200 rounded-lg p-8 max-w-md w-full shadow-sm text-center space-y-4">
+          {isSubmittingAttempt || !submitError ? (
+            <>
+              <Loader2 size={28} className="animate-spin text-slate-500 mx-auto" />
+              <p className="text-sm text-slate-600 font-medium">
+                Calificando tu examen...
+              </p>
+            </>
+          ) : (
+            <>
+              <span className="text-[10px] font-bold font-mono tracking-widest text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 uppercase">
+                No se pudo calificar
+              </span>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                {submitError}
+              </p>
+              <div className="flex flex-col sm:flex-row gap-3 justify-center">
+                <button
+                  onClick={() => submit(userAnswers)}
+                  className="px-5 py-2 bg-slate-900 text-white rounded text-xs font-bold uppercase tracking-wider hover:bg-slate-800"
+                >
+                  Reintentar envío
+                </button>
+                <button
+                  onClick={() => router.push(`/bank/${bankId}`)}
+                  className="px-5 py-2 border border-slate-300 bg-white text-slate-700 rounded text-xs font-bold uppercase tracking-wider hover:bg-slate-50"
+                >
+                  Volver al banco
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
-    const score = Math.round((correctCount / questions.length) * 100);
+  if (isFinished && result) {
+    const score = result.score;
     const passed = score >= 70;
 
     return (
@@ -272,10 +318,10 @@ export default function QuizRunner({
           {/* QUESTION REVIEW */}
           <div className="divide-y divide-slate-100">
             {questions.map((q, i) => {
-              const uAnswers = userAnswers[q.id] || [];
-              const isCorrect =
-                uAnswers.length === q.answers.length &&
-                uAnswers.every((a) => q.answers.includes(a));
+              const uAnswers = result.answers[q.id] || [];
+              const questionResult = result.results[q.id];
+              const isCorrect = questionResult?.correct ?? false;
+              const correctKey = questionResult?.key;
 
               return (
                 <div
@@ -336,12 +382,12 @@ export default function QuizRunner({
                         </div>
 
                         {/* Correct Answer (Only show if wrong) */}
-                        {!isCorrect && allowRevealKey && (
+                        {!isCorrect && allowRevealKey && correctKey && (
                           <div className="bg-white p-4 rounded border border-emerald-100 shadow-[0_0_0_1px_rgba(16,185,129,0.1)]">
                             <span className="text-[10px] font-bold text-emerald-600 uppercase block mb-2 tracking-wider">
                               Correct Key
                             </span>
-                            {q.answers.map((a: string) => (
+                            {correctKey.map((a: string) => (
                               <div
                                 key={a}
                                 className="text-emerald-900 font-medium mb-1 last:mb-0 flex items-start gap-2"
@@ -375,39 +421,28 @@ export default function QuizRunner({
           {/* FOOTER ACTIONS */}
           <div className="p-6 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row justify-center items-center gap-4">
             <button
-              onClick={() => {
-                if (attemptSubmitted) router.push(`/bank/${bankId}`);
-              }}
-              disabled={!attemptSubmitted}
-              className={cn(
-                "w-full sm:w-auto text-center px-6 py-2.5 border border-slate-300 bg-white text-slate-700 font-semibold rounded text-sm shadow-sm transition-colors",
-                attemptSubmitted
-                  ? "hover:bg-slate-50 cursor-pointer"
-                  : "opacity-50 cursor-not-allowed",
-              )}
+              onClick={() => router.push(`/bank/${bankId}`)}
+              className="w-full sm:w-auto text-center px-6 py-2.5 border border-slate-300 bg-white text-slate-700 font-semibold rounded text-sm shadow-sm transition-colors hover:bg-slate-50 cursor-pointer"
             >
-              {isSubmittingAttempt
-                ? "Guardando resultado..."
-                : "Return to Bank"}
+              Return to Bank
             </button>
             <button
               onClick={resetQuiz}
-              disabled={!attemptSubmitted}
-              className={cn(
-                "w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm",
-                attemptSubmitted
-                  ? "bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
-                  : "bg-slate-200 text-slate-400 cursor-not-allowed",
-              )}
+              disabled={isRestarting}
+              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
             >
-              <RotateCcw size={16} />
+              {isRestarting ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : (
+                <RotateCcw size={16} />
+              )}
               Retake Examination
             </button>
           </div>
         </div>
 
         {/* Formulario de Reseñas acoplado al final bajo el mismo ancho y consistencia visual */}
-        {allowReviews && userId && (
+        {canReview && (
           <div className="w-full">
             <SubmitReviewForm bankId={bankId} />
           </div>
@@ -455,13 +490,13 @@ export default function QuizRunner({
 
         {/* COLUMNA DERECHA: Timer (Alineado al final) */}
         <div className="flex justify-end">
-          {timeLimit > 0 ? (
+          {hasTimer ? (
             <div
               className={cn(
                 "flex items-center gap-2 font-mono text-sm md:text-base font-medium px-3 py-1 rounded-md bg-slate-50 border border-slate-100",
-                timeRemaining < 60
+                (timeRemaining ?? 0) < 60
                   ? "text-rose-600 bg-rose-50 border-rose-100"
-                  : timeRemaining < 300
+                  : (timeRemaining ?? 0) < 300
                     ? "text-amber-600 bg-amber-50 border-amber-100"
                     : "text-slate-900",
               )}
@@ -469,10 +504,10 @@ export default function QuizRunner({
               <Clock
                 size={16}
                 className={
-                  timeRemaining < 60 ? "text-rose-500" : "text-slate-400"
+                  (timeRemaining ?? 0) < 60 ? "text-rose-500" : "text-slate-400"
                 }
               />
-              {formatTime(timeRemaining)}
+              {formatTime(timeRemaining ?? 0)}
             </div>
           ) : (
             <div /> // espacio vacío para mantener el grid de 3 columnas
@@ -490,7 +525,7 @@ export default function QuizRunner({
             {isMultiSelect && (
               <div className="mt-4 flex items-center gap-2 text-blue-900 bg-blue-50 px-3 py-2 rounded border border-blue-100 text-xs font-bold uppercase tracking-wide inline-block">
                 <AlertTriangle size={14} />
-                Select all that apply ({currentQuestion.answers.length}{" "}
+                Select all that apply ({currentQuestion.answerCount}{" "}
                 required)
               </div>
             )}

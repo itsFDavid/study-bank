@@ -1,6 +1,10 @@
 import { NextAuthOptions } from "next-auth";
 import GoogleProvider from "next-auth/providers/google";
+import CredentialsProvider from "next-auth/providers/credentials";
+import { randomBytes } from "node:crypto";
 import { prisma } from "./prisma";
+import { checkLimit, guestLimiter } from "./ratelimit";
+import { getClientIp } from "./get-ip";
 
 export const authOptions: NextAuthOptions = {
   providers: [
@@ -8,21 +12,45 @@ export const authOptions: NextAuthOptions = {
       clientId: process.env.GOOGLE_CLIENT_ID || "",
       clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
     }),
+    // Usuario temporal: se crea un registro único al iniciar un cuestionario
+    // en un banco público, sin pedir credenciales.
+    CredentialsProvider({
+      id: "guest",
+      name: "Invitado",
+      credentials: {},
+      async authorize() {
+        try {
+          const ip = await getClientIp();
+          const allowed = await checkLimit(guestLimiter, ip);
+          if (!allowed) {
+            console.warn("[guest] rate limit alcanzado para IP:", ip);
+            return null;
+          }
+
+          const suffix = randomBytes(3).toString("hex").toUpperCase();
+          const guest = await prisma.user.create({
+            data: { name: `Invitado-${suffix}`, isGuest: true },
+            select: { id: true, name: true },
+          });
+          return { id: guest.id, name: guest.name, email: null, image: null, isGuest: true };
+        } catch (error) {
+          // Sin este log, un fallo (p. ej. migración pendiente) solo se ve como "no se pudo crear la sesión"
+          console.error("[guest] No se pudo crear el usuario temporal:", error);
+          return null;
+        }
+      },
+    }),
   ],
   callbacks: {
     // Sincroniza el usuario con PostgreSQL al loguearse con Google
     async signIn({ user, account }) {
       if (account?.provider === "google" && user.email) {
         try {
-          // Si el usuario no existe en la base de datos, lo creamos
           await prisma.user.upsert({
             where: { email: user.email },
-            update: {
-              name: user.name,
-              image: user.image,
-            },
+            update: { name: user.name, image: user.image },
             create: {
-              id: user.id, // Reutiliza el ID único o deja que Prisma maneje un cuid
+              id: user.id,
               email: user.email,
               name: user.name,
               image: user.image,
@@ -36,29 +64,35 @@ export const authOptions: NextAuthOptions = {
       }
       return true;
     },
-    // Inyecta el ID de la base de datos dentro del token JWT de la sesión
-    async jwt({ token, user }) {
+    // Inyecta el ID de la base de datos y el flag de invitado en el JWT
+    async jwt({ token, user, account }) {
       if (user) {
-        const dbUser = await prisma.user.findUnique({
-          where: { email: token.email! },
-          select: { id: true },
-        });
-        if (dbUser) {
-          token.id = dbUser.id;
+        if (account?.provider === "google" && user.email) {
+          const dbUser = await prisma.user.findUnique({
+            where: { email: user.email },
+            select: { id: true },
+          });
+          if (dbUser) {
+            token.id = dbUser.id;
+            token.isGuest = false;
+          }
+        } else {
+          token.id = user.id;
+          token.isGuest = Boolean(user.isGuest);
         }
       }
       return token;
     },
-    // Hace accesible el userId en componentes del cliente y Server Actions
     async session({ session, token }) {
       if (token && session.user) {
-        (session.user as any).id = token.id;
+        session.user.id = token.id as string;
+        session.user.isGuest = Boolean(token.isGuest);
       }
       return session;
     },
   },
   pages: {
-    signIn: "/", // Redirige a la raíz si requiere autenticación
+    signIn: "/",
   },
   session: {
     strategy: "jwt",

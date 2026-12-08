@@ -1,13 +1,12 @@
 "use client";
 
 import { useState, useId } from "react";
-import { Eye, EyeOff, Lock } from "lucide-react";
+import { Eye, EyeOff } from "lucide-react";
 
 interface FlashCardProps {
   question: string;
   answers: string[];
   options: string[];
-  hasSession?: boolean;
   isOwner?: boolean;
 }
 
@@ -15,11 +14,10 @@ export default function FlashCard({
   question,
   answers,
   options,
-  hasSession = true,
   isOwner = false,
 }: FlashCardProps) {
   const [showAnswer, setShowAnswer] = useState<boolean>(false);
-  // Si no hay sesión, answers llega [] desde el servidor — nunca hay datos reales que ocultar
+  // Para quien no es owner, answers llega [] desde el servidor
   const normalizedAnswers = answers.map((a: string) => a.trim().toLowerCase());
   const cardId = useId();
 
@@ -31,33 +29,8 @@ export default function FlashCard({
         </p>
 
         <div className="mt-4 grid gap-2 relative">
-          {!hasSession ? (
-            // Sin sesión: placeholder visual puro, sin datos reales
-            <>
-              <div className="absolute inset-0 z-10 flex items-center justify-center rounded">
-                <span className="bg-slate-900/90 text-white font-bold text-[10px] uppercase tracking-wider px-3 py-1.5 rounded shadow-md flex items-center gap-1.5">
-                  <Lock size={12} /> Inicia sesión para ver opciones
-                </span>
-              </div>
-              {/* Filas fantasma — solo CSS, sin texto real */}
-              {[...Array(4)].map((_, idx) => (
-                <div
-                  key={idx}
-                  className="flex gap-3 px-3 py-2 rounded border border-transparent blur-sm"
-                >
-                  <span className="font-mono font-bold text-slate-300 text-sm">
-                    {String.fromCharCode(65 + idx)}.
-                  </span>
-                  <div
-                    className="h-4 rounded bg-slate-200 mt-0.5"
-                    style={{ width: `${55 + ((idx * 17) % 30)}%` }}
-                  />
-                </div>
-              ))}
-            </>
-          ) : (
-            // Con sesión: opciones reales con highlight de respuesta correcta
-            options?.map((opt: string, idx: number) => {
+          {/* Highlight de la respuesta correcta: solo el owner recibe `answers` */}
+          {options?.map((opt: string, idx: number) => {
               const isCorrect = normalizedAnswers.includes(
                 opt.trim().toLowerCase(),
               );
@@ -79,8 +52,7 @@ export default function FlashCard({
                   <span>{opt}</span>
                 </div>
               );
-            })
-          )}
+            })}
         </div>
       </div>
 
@@ -104,10 +76,6 @@ export default function FlashCard({
               </>
             )}
           </button>
-        ) : !hasSession ? (
-          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide flex items-center gap-1 cursor-not-allowed">
-            <Lock size={12} /> Key Locked
-          </span>
         ) : null}
       </div>
     </div>

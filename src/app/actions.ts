@@ -3,94 +3,113 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
-
-import { attemptLimiter, checkLimit, mutationLimiter} from "@/lib/ratelimit";
+import { getSessionUser, type SessionUser } from "@/lib/session";
+import { attemptLimiter, checkLimit, mutationLimiter, progressLimiter } from "@/lib/ratelimit";
 import { getClientIp } from "@/lib/get-ip";
+import { isPastDeadline } from "@/lib/quiz";
+import { readAnswers } from "@/lib/quiz-session";
+import { Prisma } from "@prisma/client";
 
 // =====================================================
-// TIPOS DE RETORNO CONSISTENTES Y TIPADOS
+// TIPOS DE RETORNO
 // =====================================================
-type ActionSuccess = { 
-  success: true; 
-};
+type ActionSuccess = { success: true };
 
-type ActionError = { 
-  success: false; 
-  error: string; 
-  details?: Record<string, string[] | undefined> | string; 
+type ActionError = {
+  success: false;
+  error: string;
+  details?: Record<string, string[] | undefined> | string;
 };
 
 type ActionResult = ActionSuccess | ActionError;
 
-// Extensiones de interfaz para tipar de forma estricta la sesión de NextAuth
-interface CustomSessionUser {
-  name?: string | null;
-  email?: string | null;
-  image?: string | null;
-  id: string;
-}
+/** Resultado por pregunta; `key` solo viaja si la respuesta fue incorrecta y el autor permite ver la clave. */
+export type QuestionResult = { correct: boolean; key?: string[] };
+
+export type AttemptResult =
+  | {
+      success: true;
+      score: number;
+      correctCount: number;
+      totalQ: number;
+      answeredQ: number;
+      /** Respuestas que el servidor usó para calificar (pueden diferir de las del cliente si venció el tiempo). */
+      answers: Record<string, string[]>;
+      results: Record<string, QuestionResult>;
+    }
+  | ActionError;
 
 // =====================================================
 // ESQUEMAS DE VALIDACIÓN (ZOD)
 // =====================================================
-const questionSchema = z.object({
-  bankId: z.string().min(1, "Bank ID required"),
-  question: z.string().min(10, "Question must be at least 10 characters").max(2000),
-  options: z.array(z.string().min(1, "Option content cannot be empty")).min(2).max(10),
-  correctIndices: z.array(z.number().int().min(0)).min(1),
-});
+const questionSchema = z
+  .object({
+    bankId: z.string().min(1, "Bank ID required"),
+    question: z.string().trim().min(10, "Question must be at least 10 characters").max(2000),
+    options: z.array(z.string().trim().min(1, "Option content cannot be empty").max(1000)).min(2).max(10),
+    correctIndices: z.array(z.number().int().min(0)).min(1, "Selecciona al menos una respuesta correcta"),
+  })
+  .refine((v) => v.correctIndices.every((i) => i < v.options.length), {
+    message: "Una respuesta correcta apunta a una opción inexistente",
+    path: ["correctIndices"],
+  });
 
-const bankSchema = z.object({
-  title: z.string().min(3, "Title must be at least 3 characters"),
-  isPublic: z.boolean().default(false),
-  allowReviews: z.boolean().default(true),
-  maxAttempts: z.number().int().min(0).default(0),
-});
+const bankTitleSchema = z.string().trim().min(3, "Title must be at least 3 characters").max(120);
 
 const bankSettingsSchema = z.object({
   isPublic: z.boolean().default(false),
   allowReviews: z.boolean().default(true),
-  allowRevealKey: z.boolean().default(true), 
-  timeLimit: z.number().int().min(0).default(0),
-  maxAttempts: z.number().int().min(0).default(0),
+  allowRevealKey: z.boolean().default(true),
+  timeLimit: z.number().int().min(0).max(300).default(0),
+  maxAttempts: z.number().int().min(0).max(100).default(0),
 });
 
-// Helper interno para validar sesión y propiedad del recurso con tipado estricto
-async function getAuthenticatedUser(): Promise<string> {
-  const session = await getServerSession(authOptions);
-  const user = session?.user as CustomSessionUser | undefined;
+const answersSchema = z.record(z.string(), z.array(z.string().max(1000)).max(10));
 
-  // 1. Validar que la sesión exista primero
-  if (!user || !user.id) {
-    throw new Error("UNAUTHORIZED: Debe iniciar sesión con Google para realizar esta acción.");
+const submitSchema = z.object({
+  sessionId: z.string().min(1),
+  answers: answersSchema,
+});
+
+const progressSchema = z.object({
+  sessionId: z.string().min(1),
+  answers: answersSchema,
+  currentIndex: z.number().int().min(0).max(1000),
+});
+
+// =====================================================
+// HELPERS
+// =====================================================
+
+/** Cualquier sesión (Google o invitado). Para resolver cuestionarios. */
+async function requireAnyUser(): Promise<SessionUser> {
+  const user = await getSessionUser();
+  if (!user) {
+    throw new Error("UNAUTHORIZED: Debes iniciar un cuestionario o iniciar sesión primero.");
   }
+  return user;
+}
 
-  // 2. Obtener la IP y verificar el límite usando el id validado
+/** Solo cuenta de Google (no invitados) + rate limit de mutaciones (una sola vez por acción). */
+async function requireRegisteredUser(): Promise<string> {
+  const user = await requireAnyUser();
+  if (user.isGuest) {
+    throw new Error("UNAUTHORIZED: Los invitados no pueden realizar esta acción. Inicia sesión con Google.");
+  }
   const ip = await getClientIp();
   const allowed = await checkLimit(mutationLimiter, `${user.id}:${ip}`);
-  
   if (!allowed) {
     throw new Error("Demasiadas operaciones. Intenta en unos segundos.");
   }
-
-  // 3. Retornar el ID seguro
   return user.id;
 }
 
-// Helper para parsear de manera segura y tipada cualquier error en el bloque catch
 function handleActionError(error: unknown): ActionError {
   if (error instanceof z.ZodError) {
-    const issues = error.issues ?? [];
-    const messages = issues
+    const messages = (error.issues ?? [])
       .map((e) => `${e.path.join(".") || "campo"}: ${e.message}`)
       .join(" · ");
-    return {
-      success: false,
-      error: messages,
-      details: error.flatten().fieldErrors,
-    };
+    return { success: false, error: messages, details: error.flatten().fieldErrors };
   }
   if (error instanceof Error) {
     return { success: false, error: error.message };
@@ -98,49 +117,51 @@ function handleActionError(error: unknown): ActionError {
   return { success: false, error: "Ocurrió un error desconocido en el servidor." };
 }
 
+/**
+ * Lee el formulario de pregunta. Las opciones vacías se descartan y los índices
+ * correctos se reasignan a la nueva posición (antes se desfasaban si había una
+ * opción vacía en medio).
+ */
+function parseQuestionForm(formData: FormData) {
+  const rawOptions = formData.getAll("options").map((o) => o.toString());
+  const rawCorrect = formData.getAll("correctIndices").map((i) => Number(i));
+
+  const kept = rawOptions
+    .map((text, originalIndex) => ({ text: text.trim(), originalIndex }))
+    .filter((o) => o.text !== "");
+  const remap = new Map(kept.map((o, newIndex) => [o.originalIndex, newIndex]));
+
+  return questionSchema.parse({
+    bankId: formData.get("bankId")?.toString() || "",
+    question: formData.get("question")?.toString() || "",
+    options: kept.map((o) => o.text),
+    correctIndices: rawCorrect
+      .map((i) => remap.get(i))
+      .filter((i): i is number => i !== undefined),
+  });
+}
+
 // =====================================================
-// QUESTION ACTIONS (PROTEGIDAS Y TIPADAS)
+// QUESTION ACTIONS
 // =====================================================
 export async function addQuestion(formData: FormData): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-    
-    const ip = await getClientIp();
-    const allowed = await checkLimit(mutationLimiter, `${userId}:${ip}`);
-    if (!allowed) {
-      return { success: false, error: "Demasiadas operaciones. Intenta en unos segundos." };
-    }
-    
-    const bankId = formData.get("bankId")?.toString() || "";
-    const question = formData.get("question")?.toString() || "";
-    const options = formData.getAll("options").map(o => o.toString());
-    const correctIndices = formData.getAll("correctIndices").map(idx => Number(idx));
+    const userId = await requireRegisteredUser();
+    const validated = parseQuestionForm(formData);
 
-    const validated = questionSchema.parse({
-      bankId,
-      question,
-      options: options.filter(o => o.trim() !== ""),
-      correctIndices,
-    });
-
-    // Verificar propiedad: El banco debe pertenecer al usuario logueado
     const bank = await prisma.bank.findUnique({
       where: { id: validated.bankId },
       select: { userId: true },
     });
-
     if (!bank || bank.userId !== userId) {
       return { success: false, error: "FORBIDDEN: No tienes permisos para añadir preguntas a este banco." };
     }
 
-    const sanitizedOptions = validated.options.map(opt => opt.trim());
-    const correctAnswers = validated.correctIndices.map(idx => sanitizedOptions[idx]);
-
     await prisma.question.create({
       data: {
-        questionText: validated.question.trim(),
-        answers: correctAnswers,
-        options: sanitizedOptions,
+        questionText: validated.question,
+        answers: validated.correctIndices.map((i) => validated.options[i]),
+        options: validated.options,
         bankId: validated.bankId,
       },
     });
@@ -154,50 +175,28 @@ export async function addQuestion(formData: FormData): Promise<ActionResult> {
 
 export async function updateQuestion(formData: FormData): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-    
-    const ip = await getClientIp();
-    const allowed = await checkLimit(mutationLimiter, `${userId}:${ip}`);
-    if (!allowed) {
-      return { success: false, error: "Demasiadas operaciones. Intenta en unos segundos." };
-    }
-
+    const userId = await requireRegisteredUser();
     const questionId = formData.get("questionId")?.toString() || "";
-    const bankId = formData.get("bankId")?.toString() || "";
-    const question = formData.get("question")?.toString() || "";
-    const options = formData.getAll("options").map(o => o.toString());
-    const correctIndices = formData.getAll("correctIndices").map(idx => Number(idx));
+    const validated = parseQuestionForm(formData);
 
-    const validated = questionSchema.parse({
-      bankId,
-      question,
-      options: options.filter(o => o.trim() !== ""),
-      correctIndices,
-    });
-
-    // Verificar propiedad cruzada
-    const currentQuestion = await prisma.question.findUnique({
+    const current = await prisma.question.findUnique({
       where: { id: questionId },
-      include: { bank: { select: { userId: true } } },
+      select: { bankId: true, bank: { select: { userId: true } } },
     });
-
-    if (!currentQuestion || currentQuestion.bank.userId !== userId) {
+    if (!current || current.bank.userId !== userId) {
       return { success: false, error: "FORBIDDEN: No eres el propietario de este contenido." };
     }
-
-    const sanitizedOptions = validated.options.map(opt => opt.trim());
-    const correctAnswers = validated.correctIndices.map(idx => sanitizedOptions[idx]);
 
     await prisma.question.update({
       where: { id: questionId },
       data: {
         questionText: validated.question,
-        options: sanitizedOptions,
-        answers: correctAnswers,
+        options: validated.options,
+        answers: validated.correctIndices.map((i) => validated.options[i]),
       },
     });
 
-    revalidatePath(`/bank/${bankId}`);
+    revalidatePath(`/bank/${current.bankId}`);
     return { success: true };
   } catch (error) {
     return handleActionError(error);
@@ -206,25 +205,18 @@ export async function updateQuestion(formData: FormData): Promise<ActionResult> 
 
 export async function deleteQuestion(questionId: string, bankId: string): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-
-    const ip = await getClientIp();
-    const allowed = await checkLimit(mutationLimiter, `${userId}:${ip}`);
-    if (!allowed) {
-      return { success: false, error: "Demasiadas operaciones. Intenta en unos segundos." };
-    }
+    const userId = await requireRegisteredUser();
 
     const question = await prisma.question.findUnique({
       where: { id: questionId },
-      include: { bank: { select: { userId: true } } },
+      select: { bankId: true, bank: { select: { userId: true } } },
     });
-
     if (!question || question.bank.userId !== userId) {
       return { success: false, error: "FORBIDDEN: Acción no permitida." };
     }
 
     await prisma.question.delete({ where: { id: questionId } });
-    revalidatePath(`/bank/${bankId}`);
+    revalidatePath(`/bank/${question.bankId || bankId}`);
     return { success: true };
   } catch (error) {
     return handleActionError(error);
@@ -232,17 +224,27 @@ export async function deleteQuestion(questionId: string, bankId: string): Promis
 }
 
 // =====================================================
-// BANK ACTIONS (PROTEGIDAS Y TIPADAS)
+// BANK ACTIONS
 // =====================================================
+export async function createBank(title: string): Promise<ActionResult> {
+  try {
+    const userId = await requireRegisteredUser();
+    const validTitle = bankTitleSchema.parse(title);
+
+    await prisma.bank.create({
+      data: { title: validTitle, userId, isPublic: false },
+    });
+
+    revalidatePath("/");
+    return { success: true };
+  } catch (error) {
+    return handleActionError(error);
+  }
+}
+
 export async function deleteBank(bankId: string): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-
-    const ip = await getClientIp();
-    const allowed = await checkLimit(mutationLimiter, `${userId}:${ip}`);
-    if (!allowed) {
-      return { success: false, error: "Demasiadas operaciones. Intenta en unos segundos." };
-    }
+    const userId = await requireRegisteredUser();
 
     const bank = await prisma.bank.findUnique({ where: { id: bankId }, select: { userId: true } });
     if (!bank || bank.userId !== userId) {
@@ -259,37 +261,22 @@ export async function deleteBank(bankId: string): Promise<ActionResult> {
 
 export async function updateBank(bankId: string, formData: FormData): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-
-    const ip = await getClientIp();
-    const allowed = await checkLimit(mutationLimiter, `${userId}:${ip}`);
-    if (!allowed) {
-      return { success: false, error: "Demasiadas operaciones. Intenta en unos segundos." };
-    }
+    const userId = await requireRegisteredUser();
 
     const bank = await prisma.bank.findUnique({ where: { id: bankId }, select: { userId: true } });
     if (!bank || bank.userId !== userId) {
       return { success: false, error: "FORBIDDEN: No puedes modificar este banco." };
     }
 
-    const isPublic = formData.get("isPublic") === "true";
-    const allowReviews = formData.get("allowReviews") === "true";
-    const allowRevealKey = formData.get("allowRevealKey") === "true";  
-    const timeLimit = Number(formData.get("timeLimit") || 0);          
-    const maxAttempts = Number(formData.get("maxAttempts") || 0);
-
-    const validated = bankSettingsSchema.parse({ isPublic, allowReviews, allowRevealKey, timeLimit, maxAttempts });
-
-    await prisma.bank.update({
-      where: { id: bankId },
-      data: {
-        isPublic: validated.isPublic,
-        allowReviews: validated.allowReviews,
-        allowRevealKey: validated.allowRevealKey,
-        timeLimit: validated.timeLimit,
-        maxAttempts: validated.maxAttempts,
-      },
+    const validated = bankSettingsSchema.parse({
+      isPublic: formData.get("isPublic") === "true",
+      allowReviews: formData.get("allowReviews") === "true",
+      allowRevealKey: formData.get("allowRevealKey") === "true",
+      timeLimit: Number(formData.get("timeLimit") || 0),
+      maxAttempts: Number(formData.get("maxAttempts") || 0),
     });
+
+    await prisma.bank.update({ where: { id: bankId }, data: validated });
 
     revalidatePath("/");
     revalidatePath(`/bank/${bankId}`);
@@ -300,44 +287,150 @@ export async function updateBank(bankId: string, formData: FormData): Promise<Ac
   }
 }
 
-export async function submitAttempt(
-  bankId: string,
-  score: number,
-  totalQ: number,
-  answeredQ: number,
+// =====================================================
+// ATTEMPTS — el servidor controla el intento, el tiempo y la calificación
+// =====================================================
+
+/**
+ * Guarda el avance del intento en curso (respuestas + pregunta actual).
+ * Permite retomar tras recargar. Si el tiempo ya venció no guarda nada.
+ */
+export async function saveProgress(
+  sessionId: string,
+  answers: Record<string, string[]>,
+  currentIndex: number,
 ): Promise<ActionResult> {
   try {
-    const userId = await getAuthenticatedUser();
-    
+    const user = await requireAnyUser();
+    const allowed = await checkLimit(progressLimiter, user.id);
+    if (!allowed) return { success: false, error: "Demasiados guardados. Espera un momento." };
+
+    const input = progressSchema.parse({ sessionId, answers, currentIndex });
+
+    const session = await prisma.quizSession.findUnique({
+      where: { id: input.sessionId },
+      select: { userId: true, questionIds: true, expiresAt: true },
+    });
+    if (!session || session.userId !== user.id) {
+      return { success: false, error: "Intento no encontrado." };
+    }
+    if (isPastDeadline(session.expiresAt)) {
+      return { success: false, error: "El tiempo de este intento terminó." };
+    }
+
+    // Solo se guardan respuestas de preguntas que pertenecen a este intento
+    const valid = new Set(session.questionIds);
+    const clean: Record<string, string[]> = {};
+    for (const [id, given] of Object.entries(input.answers)) {
+      if (valid.has(id)) clean[id] = given;
+    }
+
+    await prisma.quizSession.update({
+      where: { id: input.sessionId },
+      data: {
+        answers: clean as Prisma.InputJsonObject,
+        currentIndex: Math.min(input.currentIndex, Math.max(0, session.questionIds.length - 1)),
+      },
+    });
+
+    return { success: true };
+  } catch (error) {
+    return handleActionError(error);
+  }
+}
+
+/**
+ * Cierra el intento en curso: califica en el servidor, registra el Attempt y
+ * elimina la sesión. Si el tiempo ya venció (con margen), ignora lo que envía el
+ * cliente y califica el último progreso guardado.
+ */
+export async function submitAttempt(
+  sessionId: string,
+  answers: Record<string, string[]>,
+): Promise<AttemptResult> {
+  try {
+    const user = await requireAnyUser();
+
     const ip = await getClientIp();
-    const allowed = await checkLimit(attemptLimiter, `${userId}:${ip}`);
+    const allowed = await checkLimit(attemptLimiter, `${user.id}:${ip}`);
     if (!allowed) {
       return { success: false, error: "Demasiados intentos registrados. Intenta más tarde." };
     }
 
-    const bank = await prisma.bank.findUnique({
-      where: { id: bankId },
-      select: { maxAttempts: true },
+    const input = submitSchema.parse({ sessionId, answers });
+
+    const session = await prisma.quizSession.findUnique({
+      where: { id: input.sessionId },
+      select: {
+        id: true,
+        userId: true,
+        bankId: true,
+        questionIds: true,
+        answers: true,
+        expiresAt: true,
+        bank: { select: { isPublic: true, userId: true, allowRevealKey: true } },
+      },
     });
-
-    if (!bank) return { success: false, error: "Banco no encontrado." };
-
-    if (bank.maxAttempts > 0) {
-      const previousAttempts = await prisma.attempt.count({
-        where: { bankId, userId },
-      });
-      if (previousAttempts >= bank.maxAttempts) {
-        return { success: false, error: "Has alcanzado el límite de intentos para este banco." };
-      }
+    if (!session || session.userId !== user.id) {
+      return {
+        success: false,
+        error: "Este intento ya fue enviado o ya no existe. Vuelve al banco para iniciar uno nuevo.",
+      };
     }
 
-    await prisma.attempt.create({
-      data: { userId, bankId, score, totalQ, answeredQ },
-    });
+    if (!session.bank.isPublic && session.bank.userId !== user.id) {
+      return { success: false, error: "FORBIDDEN: Este banco es privado." };
+    }
 
-    revalidatePath(`/bank/${bankId}`);
-    return { success: true };
+    // Tiempo agotado: manda el progreso guardado en el servidor, no lo del cliente
+    const effective = isPastDeadline(session.expiresAt)
+      ? readAnswers(session.answers)
+      : input.answers;
+
+    const questions = await prisma.question.findMany({
+      where: { id: { in: session.questionIds }, bankId: session.bankId },
+      select: { id: true, options: true, answers: true },
+    });
+    if (questions.length === 0) {
+      await prisma.quizSession.deleteMany({ where: { id: session.id } });
+      return { success: false, error: "Las preguntas de este intento ya no existen." };
+    }
+
+    const results: Record<string, QuestionResult> = {};
+    const gradedAnswers: Record<string, string[]> = {};
+    let correctCount = 0;
+    let answeredQ = 0;
+
+    for (const q of questions) {
+      // Solo cuentan las opciones que existen en la pregunta
+      const given = [...new Set((effective[q.id] ?? []).filter((a) => q.options.includes(a)))];
+      gradedAnswers[q.id] = given;
+      if (given.length > 0) answeredQ++;
+
+      const correct = given.length === q.answers.length && given.every((a) => q.answers.includes(a));
+      if (correct) correctCount++;
+
+      results[q.id] = correct
+        ? { correct: true }
+        : { correct: false, ...(session.bank.allowRevealKey ? { key: q.answers } : {}) };
+    }
+
+    const totalQ = questions.length;
+    const score = Math.round((correctCount / totalQ) * 100);
+
+    // Atómico: si dos envíos llegan a la vez, solo uno borra la sesión y registra el intento
+    await prisma.$transaction([
+      prisma.attempt.create({
+        data: { userId: user.id, bankId: session.bankId, score, totalQ, answeredQ },
+      }),
+      prisma.quizSession.delete({ where: { id: session.id } }),
+    ]);
+
+    return { success: true, score, correctCount, totalQ, answeredQ, answers: gradedAnswers, results };
   } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
+      return { success: false, error: "Este intento ya fue enviado." };
+    }
     return handleActionError(error);
   }
 }

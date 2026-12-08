@@ -3,12 +3,9 @@
 import { Plus, Loader2 } from "lucide-react";
 import { useState, useRef } from "react";
 import { toast } from "sonner";
+import { createBank } from "@/app/actions";
 
-interface CreateBankFormProps {
-  onCreate: (title: string) => Promise<void>;
-}
-
-export default function CreateBankForm({ onCreate }: CreateBankFormProps) {
+export default function CreateBankForm() {
   const [isPending, setIsPending] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
 
@@ -20,7 +17,11 @@ export default function CreateBankForm({ onCreate }: CreateBankFormProps) {
 
     setIsPending(true);
     try {
-      await onCreate(title);
+      const result = await createBank(title);
+      if (!result.success) {
+        toast.error(result.error || "No se pudo crear el banco");
+        return;
+      }
       formRef.current?.reset();
       toast.success(`Banco "${title}" creado`);
     } catch {

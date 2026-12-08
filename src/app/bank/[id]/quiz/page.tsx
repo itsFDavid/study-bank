@@ -3,48 +3,27 @@ import QuizRunner from "@/components/QuizRunner";
 import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/auth";
+import { getSessionUser } from "@/lib/session";
+import { secondsRemaining } from "@/lib/quiz";
+import { createQuizSession, findQuizSession, readAnswers } from "@/lib/quiz-session";
 
 interface PageProps {
   params: Promise<{ id: string }>;
 }
 
-interface CustomSessionUser {
-  id: string;
-}
-
+// Lo que viaja al navegador: NUNCA incluye las respuestas correctas,
+// solo cuántas hay (para saber si es de selección múltiple).
 interface QuizQuestionData {
   id: string;
   questionText: string;
   options: string[];
-  answers: string[];
-}
-
-// Algoritmo puro de mezcla Fisher-Yates (Fuertemente Tipado)
-function shuffleArray<T>(array: T[]): T[] {
-  const shuffled: T[] = [...array];
-  for (let i = shuffled.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const temp = shuffled[i];
-    shuffled[i] = shuffled[j];
-    shuffled[j] = temp;
-  }
-  return shuffled;
+  answerCount: number;
 }
 
 export default async function QuizPage({ params }: PageProps) {
   const { id } = await params;
-  const session = await getServerSession(authOptions);
-  const currentUserId: string | undefined = (
-    session?.user as CustomSessionUser | undefined
-  )?.id;
+  const user = await getSessionUser();
 
-  if (!currentUserId) {
-    return redirect("/");
-  }
-
-  // Consulta relacional estricta optimizada mediante select selectivo
   const bank = await prisma.bank.findUnique({
     where: { id },
     select: {
@@ -57,51 +36,23 @@ export default async function QuizPage({ params }: PageProps) {
       timeLimit: true,
       userId: true,
       questions: {
-        select: {
-          id: true,
-          questionText: true,
-          options: true,
-          answers: true,
-        },
+        select: { id: true, questionText: true, options: true, answers: true },
       },
     },
   });
 
   if (!bank) return notFound();
 
-  const attemptCount = await prisma.attempt.count({
-    where: { bankId: id, userId: currentUserId },
-  });
-
-  if (bank.maxAttempts > 0 && attemptCount >= bank.maxAttempts) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center p-8 bg-slate-50 text-center font-sans gap-4">
-        <div className="bg-white border border-slate-200 rounded-lg p-8 max-w-md w-full shadow-sm space-y-4">
-          <span className="text-[10px] font-bold font-mono tracking-widest text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 uppercase">
-            Acceso Bloqueado
-          </span>
-          <h1 className="text-lg font-bold text-slate-900 mt-2">
-            Límite de intentos alcanzado
-          </h1>
-          <p className="text-xs text-slate-500 leading-relaxed">
-            Has utilizado todos los intentos disponibles para este banco de
-            preguntas ({bank.maxAttempts} de {bank.maxAttempts}).
-          </p>
-          <Link
-            href={`/bank/${bank.id}`}
-            className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 border border-slate-300 px-4 py-2 rounded hover:bg-slate-50 transition-colors"
-          >
-            <ArrowLeft size={14} /> Volver al banco
-          </Link>
-        </div>
-      </div>
-    );
-  }
-  
-  // Control de Acceso del Lado del Servidor (Cierre de seguridad estricto)
-  const isOwner = bank.userId === currentUserId;
+  // Control de acceso del lado del servidor
+  const isOwner = bank.userId === user?.id;
   if (!bank.isPublic && !isOwner) {
     return redirect("/");
+  }
+
+  // Banco público sin sesión: la página del banco crea el usuario temporal
+  // al pulsar "Iniciar cuestionario" y regresa aquí.
+  if (!user) {
+    return redirect(`/bank/${id}`);
   }
 
   // Validación semántica de registros existentes
@@ -125,11 +76,69 @@ export default async function QuizPage({ params }: PageProps) {
     );
   }
 
-  // Mezcla y segmentación de datos limitada a 60 reactivos
-  const shuffledQuestions: QuizQuestionData[] = shuffleArray<QuizQuestionData>(
-    bank.questions,
+  // El intento vive en el servidor: si ya hay uno en curso se retoma (mismo orden,
+  // mismas respuestas y el tiempo que quedaba); si no, se crea uno nuevo.
+  let session = await findQuizSession(user.id, bank.id);
+
+  if (!session) {
+    const attemptCount = await prisma.attempt.count({
+      where: { bankId: id, userId: user.id },
+    });
+
+    if (bank.maxAttempts > 0 && attemptCount >= bank.maxAttempts) {
+      return (
+        <div className="min-h-screen flex flex-col items-center justify-center p-8 bg-slate-50 text-center font-sans gap-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-8 max-w-md w-full shadow-sm space-y-4">
+            <span className="text-[10px] font-bold font-mono tracking-widest text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 uppercase">
+              Acceso Bloqueado
+            </span>
+            <h1 className="text-lg font-bold text-slate-900 mt-2">
+              Límite de intentos alcanzado
+            </h1>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              Has utilizado todos los intentos disponibles para este banco de
+              preguntas ({bank.maxAttempts} de {bank.maxAttempts}).
+            </p>
+            <Link
+              href={`/bank/${bank.id}`}
+              className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-700 border border-slate-300 px-4 py-2 rounded hover:bg-slate-50 transition-colors"
+            >
+              <ArrowLeft size={14} /> Volver al banco
+            </Link>
+          </div>
+        </div>
+      );
+    }
+
+    session = await createQuizSession({
+      userId: user.id,
+      bankId: bank.id,
+      questionIds: bank.questions.map((q) => q.id),
+      timeLimitMinutes: bank.timeLimit,
+    });
+  }
+
+  // Preguntas en el orden guardado; las respuestas correctas se quedan en el servidor
+  const byId = new Map(bank.questions.map((q) => [q.id, q]));
+  const selectedQuestions: QuizQuestionData[] = session.questionIds.flatMap((qid) => {
+    const q = byId.get(qid);
+    return q
+      ? [{ id: q.id, questionText: q.questionText, options: q.options, answerCount: q.answers.length }]
+      : [];
+  });
+
+  // Todas las preguntas del intento fueron eliminadas: empezar de nuevo
+  if (selectedQuestions.length === 0) {
+    await prisma.quizSession.deleteMany({ where: { id: session.id } });
+    return redirect(`/bank/${bank.id}/quiz`);
+  }
+
+  const validIds = new Set(selectedQuestions.map((q) => q.id));
+  const savedAnswers = Object.fromEntries(
+    Object.entries(readAnswers(session.answers)).filter(([qid]) => validIds.has(qid)),
   );
-  const selectedQuestions: QuizQuestionData[] = shuffledQuestions.slice(0, 60);
+  const initialIndex = Math.min(session.currentIndex, selectedQuestions.length - 1);
+  const resumed = Object.keys(savedAnswers).length > 0 || initialIndex > 0;
 
   return (
     <div className="min-h-screen bg-slate-50 py-8 px-4 font-sans">
@@ -144,12 +153,16 @@ export default async function QuizPage({ params }: PageProps) {
 
       {/* Inyección de los parámetros de negocio tipados al componente de UI */}
       <QuizRunner
+        key={session.id}
+        sessionId={session.id}
         questions={selectedQuestions}
         bankId={bank.id}
-        allowReviews={bank.allowReviews}
-        maxAttempts={bank.maxAttempts}
+        initialAnswers={savedAnswers}
+        initialIndex={initialIndex}
+        initialSecondsRemaining={secondsRemaining(session.expiresAt)}
+        resumed={resumed}
+        canReview={bank.allowReviews && !user.isGuest && !isOwner}
         allowRevealKey={bank.allowRevealKey}
-        timeLimit={bank.timeLimit}
       />
     </div>
   );
