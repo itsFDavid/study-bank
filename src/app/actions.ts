@@ -33,6 +33,9 @@ export type AttemptResult =
       correctCount: number;
       totalQ: number;
       answeredQ: number;
+      /** Número de este intento (incluye el actual) y tope del banco (0 = sin límite). */
+      attemptNumber: number;
+      maxAttempts: number;
       /** Respuestas que el servidor usó para calificar (pueden diferir de las del cliente si venció el tiempo). */
       answers: Record<string, string[]>;
       results: Record<string, QuestionResult>;
@@ -368,7 +371,7 @@ export async function submitAttempt(
         questionIds: true,
         answers: true,
         expiresAt: true,
-        bank: { select: { isPublic: true, userId: true, allowRevealKey: true } },
+        bank: { select: { isPublic: true, userId: true, allowRevealKey: true, maxAttempts: true } },
       },
     });
     if (!session || session.userId !== user.id) {
@@ -426,7 +429,21 @@ export async function submitAttempt(
       prisma.quizSession.delete({ where: { id: session.id } }),
     ]);
 
-    return { success: true, score, correctCount, totalQ, answeredQ, answers: gradedAnswers, results };
+    const attemptNumber = await prisma.attempt.count({
+      where: { userId: user.id, bankId: session.bankId },
+    });
+
+    return {
+      success: true,
+      score,
+      correctCount,
+      totalQ,
+      answeredQ,
+      attemptNumber,
+      maxAttempts: session.bank.maxAttempts,
+      answers: gradedAnswers,
+      results,
+    };
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025") {
       return { success: false, error: "Este intento ya fue enviado." };

@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import QuizRunner from "@/components/QuizRunner";
+import ReviewSection from "@/components/ReviewSection";
 import { notFound, redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
@@ -35,6 +36,11 @@ export default async function QuizPage({ params }: PageProps) {
       allowRevealKey: true,
       timeLimit: true,
       userId: true,
+      reviews: {
+        include: { user: { select: { id: true, name: true, image: true } } },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      },
       questions: {
         select: { id: true, questionText: true, options: true, answers: true },
       },
@@ -140,6 +146,27 @@ export default async function QuizPage({ params }: PageProps) {
   const initialIndex = Math.min(session.currentIndex, selectedQuestions.length - 1);
   const resumed = Object.keys(savedAnswers).length > 0 || initialIndex > 0;
 
+  const isRegistered = !user.isGuest;
+  const userExistingReview = isRegistered
+    ? await prisma.review.findFirst({
+        where: { bankId: bank.id, userId: user.id },
+        select: { id: true },
+      })
+    : null;
+
+  // Sección de reseñas completa (lista + formulario); QuizRunner la muestra al final de los resultados
+  const reviewsSection = (
+    <ReviewSection
+      reviews={bank.reviews}
+      allowReviews={bank.allowReviews}
+      bankId={bank.id}
+      isOwner={isOwner}
+      hasSession={isRegistered}
+      userAlreadyReviewed={!!userExistingReview}
+      currentUserId={user.id}
+    />
+  );
+
   return (
     <div className="min-h-screen bg-slate-50 py-8 px-4 font-sans">
       <div className="max-w-4xl mx-auto mb-6">
@@ -161,7 +188,7 @@ export default async function QuizPage({ params }: PageProps) {
         initialIndex={initialIndex}
         initialSecondsRemaining={secondsRemaining(session.expiresAt)}
         resumed={resumed}
-        canReview={bank.allowReviews && !user.isGuest && !isOwner}
+        reviewsSection={reviewsSection}
         allowRevealKey={bank.allowRevealKey}
       />
     </div>
