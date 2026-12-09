@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { ReviewData } from "@/types";
-import { Edit2, Trash2, Star, User, ChevronLeft, ChevronRight } from "lucide-react";
+import { Edit2, Trash2, User, ChevronLeft, ChevronRight } from "lucide-react";
+import StarRating from "./StarRating";
 import { updateReview, deleteReview } from "@/app/review-actions";
 import { toast } from "sonner";
 import Image from "next/image";
@@ -103,10 +104,15 @@ export default function ReviewSection({
             Puntuación colectiva basada en {reviews.length} revisiones.
           </p>
         </div>
-        <div className="flex items-center gap-1.5 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded">
-          <Star size={16} className="text-amber-500 fill-amber-500" />
-          <span className="text-base font-mono font-bold text-amber-900">
-            {averageRating || "N/A"}
+        <div className="flex flex-col items-end gap-1">
+          <div className="flex items-center gap-2">
+            <span className="text-2xl font-mono font-bold text-slate-900 leading-none">
+              {averageRating ? averageRating.toFixed(1) : "N/A"}
+            </span>
+            <StarRating value={averageRating} size={18} />
+          </div>
+          <span className="text-[10px] uppercase tracking-wider text-slate-400">
+            {reviews.length} {reviews.length === 1 ? "reseña" : "reseñas"}
           </span>
         </div>
       </div>
@@ -156,9 +162,7 @@ export default function ReviewSection({
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <div className="text-xs font-mono font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-100">
-                        {review.rating.toFixed(1)} ★
-                      </div>
+                      <StarRating value={review.rating} size={14} showValue />
                       {/* Botones de editar/eliminar — solo para la reseña propia */}
                       {isMyReview && !isEditing && (
                         <div className="flex gap-1 ml-1">
@@ -184,25 +188,12 @@ export default function ReviewSection({
                   {/* Modo edición inline */}
                   {isEditing ? (
                     <div className="space-y-2 pt-1">
-                      {/* Selector de estrellas simplificado */}
-                      <div className="flex gap-1">
-                        {[1, 2, 3, 4, 5].map((s) => (
-                          <button
-                            key={s}
-                            type="button"
-                            onClick={() => setEditRating(s)}
-                          >
-                            <Star
-                              size={16}
-                              className={
-                                s <= editRating
-                                  ? "fill-amber-400 text-amber-400"
-                                  : "text-slate-300"
-                              }
-                            />
-                          </button>
-                        ))}
-                      </div>
+                      <StarRating
+                        value={editRating}
+                        onChange={setEditRating}
+                        size={24}
+                        showValue
+                      />
                       <textarea
                         value={editComment}
                         onChange={(e) => setEditComment(e.target.value)}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, type ReactNode } from "react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
@@ -14,7 +14,6 @@ import {
   Loader2,
 } from "lucide-react";
 import Link from "next/link";
-import SubmitReviewForm from "./SubmitReviewForm";
 import { submitAttempt, saveProgress, type AttemptResult } from "@/app/actions";
 import { useRouter } from "next/navigation";
 
@@ -33,7 +32,8 @@ interface QuizRunnerProps {
   sessionId: string;
   questions: QuizQuestion[];
   bankId: string;
-  canReview: boolean;
+  /** Sección de reseñas (lista + formulario) que se muestra al final de los resultados */
+  reviewsSection: ReactNode;
   allowRevealKey: boolean;
   /** Respuestas guardadas al retomar un intento */
   initialAnswers: Record<string, string[]>;
@@ -50,7 +50,7 @@ export default function QuizRunner({
   sessionId,
   questions,
   bankId,
-  canReview,
+  reviewsSection,
   allowRevealKey,
   initialAnswers,
   initialIndex,
@@ -274,6 +274,8 @@ export default function QuizRunner({
   if (isFinished && result) {
     const score = result.score;
     const passed = score >= 70;
+    const hasAttemptLimit = result.maxAttempts > 0;
+    const noAttemptsLeft = hasAttemptLimit && result.attemptNumber >= result.maxAttempts;
 
     return (
       <div className="max-w-5xl mx-auto py-12 px-6 font-sans space-y-8">
@@ -311,6 +313,15 @@ export default function QuizRunner({
               </span>
               <span className="text-xs font-bold text-slate-300 uppercase mt-2 tracking-widest">
                 Final Score
+              </span>
+              <span className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-slate-600 bg-slate-800 px-3 py-1 text-[11px] font-bold font-mono uppercase tracking-widest text-slate-200">
+                Intento {result.attemptNumber}
+                {hasAttemptLimit ? `/${result.maxAttempts}` : ""}
+                {!hasAttemptLimit && (
+                  <span className="text-slate-400 normal-case font-sans tracking-normal">
+                    · sin límite
+                  </span>
+                )}
               </span>
             </div>
           </div>
@@ -426,27 +437,34 @@ export default function QuizRunner({
             >
               Return to Bank
             </button>
-            <button
-              onClick={resetQuiz}
-              disabled={isRestarting}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
-            >
-              {isRestarting ? (
-                <Loader2 size={16} className="animate-spin" />
-              ) : (
-                <RotateCcw size={16} />
-              )}
-              Retake Examination
-            </button>
+            {noAttemptsLeft ? (
+              <span className="w-full sm:w-auto text-center px-6 py-2.5 rounded text-sm font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed">
+                Sin intentos restantes
+              </span>
+            ) : (
+              <button
+                onClick={resetQuiz}
+                disabled={isRestarting}
+                className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded text-sm font-semibold transition-colors shadow-sm bg-slate-900 text-white hover:bg-slate-800 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+              >
+                {isRestarting ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <RotateCcw size={16} />
+                )}
+                Retake Examination
+                {hasAttemptLimit && (
+                  <span className="font-mono text-xs opacity-70">
+                    ({result.maxAttempts - result.attemptNumber} restantes)
+                  </span>
+                )}
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Formulario de Reseñas acoplado al final bajo el mismo ancho y consistencia visual */}
-        {canReview && (
-          <div className="w-full">
-            <SubmitReviewForm bankId={bankId} />
-          </div>
-        )}
+        {/* Reseñas al final de los resultados */}
+        <div className="w-full">{reviewsSection}</div>
       </div>
     );
   }

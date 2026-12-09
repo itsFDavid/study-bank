@@ -2,7 +2,8 @@
 
 import { useState, useTransition } from "react";
 import { submitReview } from "@/app/review-actions";
-import { Star, MessageSquare, Loader2 } from "lucide-react";
+import { MessageSquare, Loader2 } from "lucide-react";
+import StarRating from "./StarRating";
 import { toast } from "sonner";
 
 interface SubmitReviewFormProps {
@@ -11,11 +12,16 @@ interface SubmitReviewFormProps {
 
 export default function SubmitReviewForm({ bankId }: SubmitReviewFormProps) {
   const [isPending, startTransition] = useTransition();
-  const [rating, setRating] = useState<number>(5.0);
+  const [rating, setRating] = useState<number>(0);
   const [comment, setComment] = useState<string>("");
 
   const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+
+    if (rating < 0.5) {
+      toast.error("Elige una calificación tocando las estrellas.");
+      return;
+    }
 
     if (comment.trim().length < 5) {
       toast.error("El comentario debe tener al menos 5 caracteres.");
@@ -36,7 +42,7 @@ export default function SubmitReviewForm({ bankId }: SubmitReviewFormProps) {
           id: toastId,
         });
         setComment("");
-        setRating(5.0);
+        setRating(0);
       } else {
         toast.error(result.error, { id: toastId });
       }
@@ -57,42 +63,15 @@ export default function SubmitReviewForm({ bankId }: SubmitReviewFormProps) {
         </p>
       </div>
 
-      {/* Selector de Estrellas con Soporte Decimal */}
-      <div className="space-y-1.5">
+      {/* Estrellas: clic en la mitad izquierda = media, derecha = completa */}
+      <div className="space-y-2">
         <label className="block text-xs font-bold text-slate-500 uppercase">
-          Calificación ({rating.toFixed(1)} de 5.0)
+          Calificación
         </label>
-        <div className="flex items-center gap-1">
-          {[1, 2, 3, 4, 5].map((star) => {
-            const isSelected = star <= rating;
-            return (
-              <button
-                key={star}
-                type="button"
-                onClick={() => setRating(star)}
-                className="text-amber-400 hover:scale-110 transition-transform focus:outline-none"
-              >
-                <Star
-                  size={20}
-                  className={
-                    isSelected
-                      ? "fill-amber-400 text-amber-400"
-                      : "text-slate-300"
-                  }
-                />
-              </button>
-            );
-          })}
-          <input
-            type="range"
-            min="1.0"
-            max="5.0"
-            step="0.5"
-            value={rating}
-            onChange={(e) => setRating(parseFloat(e.target.value))}
-            className="w-24 ml-4 accent-slate-900 h-1 bg-slate-200 rounded-lg cursor-pointer"
-          />
-        </div>
+        <StarRating value={rating} onChange={setRating} size={34} showValue />
+        <p className="text-[10px] text-slate-400">
+          Toca la mitad de una estrella para media calificación.
+        </p>
       </div>
 
       {/* Caja de Comentarios */}

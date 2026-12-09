@@ -30,8 +30,9 @@ const reviewSchema = z.object({
   bankId: z.string().min(1, "El ID del banco es requerido."),
   rating: z
     .number()
-    .min(1.0, "La calificación mínima es de 1 estrella.")
-    .max(5.0, "La calificación máxima es de 5 estrellas."),
+    .min(0.5, "La calificación mínima es de media estrella.")
+    .max(5.0, "La calificación máxima es de 5 estrellas.")
+    .multipleOf(0.5, "La calificación avanza de media en media estrella."),
   comment: z
     .string()
     .min(5, "El comentario o duda debe tener al menos 5 caracteres.")
@@ -150,7 +151,11 @@ export async function updateReview(formData: FormData): Promise<ActionResult> {
     const comment = formData.get("comment")?.toString() || "";
 
     const validated = z.object({
-      rating: z.number().min(1, "Mínimo 1 estrella").max(5, "Máximo 5 estrellas"),
+      rating: z
+        .number()
+        .min(0.5, "Mínimo media estrella")
+        .max(5, "Máximo 5 estrellas")
+        .multipleOf(0.5, "Solo medias estrellas"),
       comment: z.string().min(5, "Al menos 5 caracteres").max(1000, "Máximo 1000 caracteres"),
     }).parse({ rating, comment });
 
